@@ -63,6 +63,8 @@ export const ROWS = {
   capex: { statement: "cashflow", keys: ["CapitalExpenditure"] },
   freeCashFlow: { statement: "cashflow", keys: ["FreeCashFlow"] },
   dividendsPaid: { statement: "cashflow", keys: ["CashDividendsPaid", "CommonStockDividendPaid"] },
+  /** Shares bought back (negative: cash out), for Tradex's shareholder yield. */
+  buybacks: { statement: "cashflow", keys: ["RepurchaseOfCapitalStock"] },
 } as const satisfies Record<string, Row>;
 
 export type ValueName = keyof typeof ROWS;

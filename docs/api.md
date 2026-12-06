@@ -681,10 +681,10 @@ public by then is left out. About 1,150 companies: ~5 MB, ~50 ms.
 unusualItems, pretaxIncome, taxProvision, netIncome` (to common shareholders)`, interestExpense, sga,
 depreciation, dilutedEps`; balance sheet (annual, quarterly when the source has it) — `totalAssets,
 currentAssets, currentLiabilities, equity, totalDebt, longTermDebt, cash, receivables, netPpe,
-sharesOutstanding`; cash flow (annual) — `operatingCashFlow, capex, freeCashFlow, dividendsPaid`.
+sharesOutstanding`; cash flow (annual) — `operatingCashFlow, capex, freeCashFlow, dividendsPaid, buybacks`.
 Each is one Yahoo row (`src/fundamentals/mapping.ts` lists which); `ebit` is Yahoo's EBIT row only
 — banks have none — and `operatingIncome` is served beside it (`ebit ?? operatingIncome` is what
-Tradex's reference did). Yahoo's sign conventions are kept (`capex` and `dividendsPaid` negative).
+Tradex's reference did). Yahoo's sign conventions are kept (`capex`, `dividendsPaid` and `buybacks` negative).
 
 **`availableFrom`**, the first day a period's numbers were public:
 - the company's **results board meeting** (NSE's PR zip, as in `/v1/results-calendar`) within 75
