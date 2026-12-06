@@ -434,6 +434,9 @@ environment in Docker). Copy [.env.example](.env.example) to start.
 | `HUB_DISK_WARN_GB` | `5` | `/v1/status` warns when free space where the database or backups live is under this (GB, decimals allowed). |
 | `HUB_DISK_MIN_GB` | `2` | …and reports a problem under this; `hub data nse-history` and backups won't start, and stop, below it. `0` = no floor. |
 | `HUB_EOD_HISTORY_YEARS` | `2` | End-of-day mode only (no broker): years of NSE archive the server downloads by itself on start, for daily candles. `0` = none. |
+| `HUB_FUNDAMENTALS` | `off` | `on` = the server refreshes company fundamentals from Yahoo Finance: liquid stocks weekly, and companies just after their results meeting (evenings). |
+| `HUB_USD_INR` | `94.5` | USD→INR rate for companies whose statements are in dollars (INFY). |
+| `HUB_FUNDAMENTALS_MIN_TURNOVER_CR` | `1` | The weekly refresh asks about stocks trading at least this many ₹ crore a day (60-session median). |
 | `FYERS_CLIENT_ID` | — | Fyers app ID, e.g. `ABCD1234EF-100`. |
 | `FYERS_SECRET_KEY` | — | Fyers app secret. |
 | `FYERS_FY_ID` | — | Your Fyers login ID. |
@@ -515,6 +518,12 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - **Status at a glance:** `npm run hub -- data status` (or `GET /v1/status`) shows the health check, the broker
   connection and today's budget, dataset freshness, and a live line: the persistent symbols, when
   the last tick arrived and whether a gap repair is queued or stopped.
+- **Fundamentals (value screen):** `npm run hub -- data fundamentals import <dir of yfinance JSON dumps>`
+  loads company statements; `npm run hub -- data fundamentals fetch [--symbols A,B] [--limit N]` asks
+  Yahoo Finance for them (gently: two requests at a time, a minute's pause after a 429), and
+  `HUB_FUNDAMENTALS=on` has the server keep them fresh. Served point in time by
+  `/v1/fundamentals/latest`, next to `/v1/market/liquidity` and `/v1/indices/valuations`
+  ([docs/api.md](docs/api.md#value-screen-data-fundamentals-liquidity-index-valuations)).
 - **Data quality:** `npm run hub -- data quality` lists what the checks found (`--full` checks every
   stored day again); `/v1/status` sums it up under `quality`, and `GET /v1/quality` lists it.
 - **Live prices:** the socket opens at 09:15 IST and closes after 15:30 on weekdays. In
