@@ -12,7 +12,8 @@ import path from "node:path";
 
 const LOCK_FILE = "owner.lock";
 
-function alive(pid: number): boolean {
+/** Is a process with this pid running? */
+export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

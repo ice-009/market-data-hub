@@ -8,7 +8,7 @@ date** (so `new Date(t).toISOString().slice(0, 10)` is the trade date); intraday
 instant they start. Query dates are `YYYY-MM-DD` (IST) or epoch ms. For intraday data `from` means
 the start of that IST day and `to` its end.
 
-**Scopes.** `history`: candles, universes, lots, results calendar, regime, ticker renames, data quality. `fo`: everything under
+**Scopes.** `history`: candles, universes, lots, results calendar, regime, ticker renames, data quality, fundamentals, liquidity, index valuations. `fo`: everything under
 `/v1/fo` and `/v1/options`. `live`: quotes and the price stream. `admin` holds every scope (and alone may pin live
 symbols).
 
@@ -31,6 +31,10 @@ symbols).
 | `GET /v1/calendar[?from&to]` | history | trading days, holidays and special sessions: NSE's holiday circular + what its archive shows |
 | `GET /v1/market/regime[?universe]` | history | stored daily candles + cash bhavcopy |
 | `GET /v1/indices` | history | NSE index file (`ind_close_all`); synthetic baskets from the cash bhavcopy |
+| `GET /v1/indices/valuations[?names&from&to]` | history | NSE index file: daily close, P/E, P/B, dividend yield |
+| `GET /v1/fundamentals/latest[?asOf&symbols]` | history | company statements (yfinance dumps, Yahoo Finance), point in time |
+| `GET /v1/fundamentals?symbols[&asOf]` | history | company statements, every stored period |
+| `GET /v1/market/liquidity[?asOf&minCr]` | history | the stored cash bhavcopies |
 | `GET /v1/quality[?check&severity&subject&from&to&status&limit]` | history | the data-quality checks' findings |
 | `GET /v1/symbols/history?symbol[&date]` | history | NSE `symbolchange.csv` + ISINs in the cash bhavcopy |
 | `GET /v1/symbols/changes[?symbol][&from&to]` | history | NSE `symbolchange.csv` + ISINs in the cash bhavcopy |
@@ -642,6 +646,104 @@ cash bhavcopy closes and stored daily candles). `healthy` / `caution` / `risk-of
 NIFTY's daily candles come from NSE's index file when it is stored (below), so the regime needs no
 broker.
 
+## Value screen data: fundamentals, liquidity, index valuations
+
+For Tradex's value screen (market-data-hub#65; the contract is `docs/value-screen.md` in
+ice-009/tradex-public). Days are `YYYY-MM-DD`; money is in **rupees** (not crore) except
+`turnoverCr`. All need the `history` scope.
+
+### GET /v1/fundamentals/latest[?asOf=YYYY-MM-DD][&symbols=A,B]
+
+Every company with statements (or only `symbols`), each with its newest **5 annual** and **8
+quarterly** periods whose `availableFrom` ≤ `asOf` (default today, IST). A company with nothing
+public by then is left out. About 1,150 companies: ~5 MB, ~50 ms.
+
+```jsonc
+{
+  "asOf": "2026-12-02",
+  "companies": [
+    {
+      "symbol": "TCS",
+      "name": "Tata Consultancy Services Limited",
+      "sector": "Technology", "industry": "Information Technology Services",
+      "currency": "INR",            // after conversion
+      "reportedIn": "INR",          // what the statements were in (INFY: "USD")
+      "fetchedAt": "2026-12-06",    // IST day the data was fetched
+      "quote": { "marketCap": 9211651031040, "trailingDividendYield": 0.0264, "sharesOutstanding": 3618087518 },  // at fetch time; null when none
+      "annual": [ { "end": "2026-03-31", "availableFrom": "2026-04-10", "values": { "revenue": 2.6e12, "netIncome": 5.1e11, … } } ],  // newest first
+      "quarterly": [ { "end": "2026-09-30", "availableFrom": "2026-10-09", "values": { … } } ]
+    }
+  ]
+}
+```
+
+**Values** (each may be missing): income — `revenue, grossProfit, ebit, operatingIncome,
+unusualItems, pretaxIncome, taxProvision, netIncome` (to common shareholders)`, interestExpense, sga,
+depreciation, dilutedEps`; balance sheet (annual, quarterly when the source has it) — `totalAssets,
+currentAssets, currentLiabilities, equity, totalDebt, longTermDebt, cash, receivables, netPpe,
+sharesOutstanding`; cash flow (annual) — `operatingCashFlow, capex, freeCashFlow, dividendsPaid, buybacks`.
+Each is one Yahoo row (`src/fundamentals/mapping.ts` lists which); `ebit` is Yahoo's EBIT row only
+— banks have none — and `operatingIncome` is served beside it (`ebit ?? operatingIncome` is what
+Tradex's reference did). Yahoo's sign conventions are kept (`capex`, `dividendsPaid` and `buybacks` negative).
+
+**`availableFrom`**, the first day a period's numbers were public:
+- the company's **results board meeting** (NSE's PR zip, as in `/v1/results-calendar`) within 75
+  days after the period end, **plus one day** (results usually come after the meeting, after
+  hours); the latest such meeting, so a postponed one never shows numbers early;
+- otherwise SEBI LODR's deadline (Reg. 33(3)): **45 days** after a quarter, **60 days** after the
+  fiscal year — and 60 for the quarter that ends the fiscal year (the month of the company's annual
+  periods), which is published with the annual results.
+Periods' availability is worked out again whenever they are stored and each evening (the PR zips
+announce meetings ahead). `GET /v1/fundamentals` marks an estimated date with `"estimated": true`.
+
+**Currency.** Yahoo labels INFY and HCLTECH as US-dollar reporters, but only INFY's statements are
+in dollars. A USD label is checked: the statements are multiplied by the USD→INR rate
+(`HUB_USD_INR`, default 94.5; `--usd-inr` on import/fetch) only when the newest annual profit × rate
+is closer, in log terms, to market cap ÷ trailing P/E than the profit as it stands (without a P/E:
+revenue against market cap ÷ price-to-sales; with neither, the label is trusted). Share counts are
+never converted. The rate and factor are stored with the company.
+
+### GET /v1/fundamentals?symbols=A,B[&asOf]
+
+The same company shape for up to 50 symbols, with **every** stored period public by `asOf`
+(history builds up beyond Yahoo's ~4 years as the hub keeps refetching), plus
+`"missing": ["…"]` for symbols without statements. 400 without `symbols`.
+
+Both answer 503 `not_ready` until something is stored (`hub data fundamentals import|fetch`).
+
+### GET /v1/market/liquidity[?asOf=YYYY-MM-DD][&minCr=1]
+
+Every stock in the `EQ`, `BE` or `BZ` series of the cash bhavcopy (or `EQ/BE`, the series of days
+imported from Tradex, whose series isn't known) of `asOf`, or of the last stored
+session before it (`asOf` in the answer is that session), most traded first:
+
+```json
+{ "asOf": "2026-12-02", "rows": [ { "symbol": "TCS", "series": "EQ", "close": 2522.3, "turnoverCr": 717.3, "sessions": 5526, "delivPct": 42.27 } ] }
+```
+
+`turnoverCr`: the median of close × volume over the market's last 60 sessions, over the days the
+stock traded in them, in ₹ crore. `sessions`: sessions the symbol traded under this ticker (any
+series) up to that day. `delivPct`: that day's delivery %, or null. `minCr` (default 0) drops
+stocks below it. 503 `not_ready` when no cash bhavcopy is stored by then. On the full archive
+about 1,650 stocks trade ≥ ₹1 cr a day (Dec 2026); the session counts take ~1 s the first time
+for a day, then come from memory.
+
+### GET /v1/indices/valuations[?names=Nifty 50,Nifty Bank][&from&to]
+
+NSE's daily close, P/E, P/B and dividend yield per index from its index file, columnar, oldest
+first. Every stored day is served; the close is always there, so factor indices without candles
+(NIFTY500 Value 50, Quality 30…) still have a price history:
+
+```json
+{ "series": { "Nifty 50": { "days": ["2012-02-21", "…"], "close": [5607.15, "…"], "pe": [17.9, "…"], "pb": [3.1, "…"], "dy": [1.4, "…"] } } }
+```
+
+An index the hub serves (see below) is one series across NSE's renames ("CNX Nifty" → "Nifty 50"),
+under its current name; any other index under the newest spelling NSE printed. `names`
+(comma-separated, any of an index's names, case ignored) picks indices; without it, every index
+with a P/E (~175 indices, ~7 MB from 2012). Days with none of the three values are left out;
+`to` defaults to today.
+
 ## GET /v1/indices
 
 Every index and synthetic basket with daily candles, how far back each one's stored history
@@ -1199,6 +1301,16 @@ What the hub does by itself when it starts again (details in [h2-design.md](h2-d
   the disk space for it ([data backup](#data-backup)) it is skipped with one warning in the log and
   tried again an hour later.
 
+- **Fundamentals refresh** when `HUB_FUNDAMENTALS=on` (off by default), in the evening window
+  (18:30–23:30 IST): every stock trading ≥ `HUB_FUNDAMENTALS_MIN_TURNOVER_CR` (default ₹1 cr) a day,
+  once a week, from Yahoo Finance (companies fetched in the last 6 days are skipped, so a stopped run
+  resumes; a run that Yahoo stops is tried again 6 hours later), and every evening the companies
+  whose results board meeting was 2–10 days ago and that weren't fetched since. Yahoo is asked at
+  most 2 requests at a time, 0.5 s apart, with a minute's pause after a 429; a company is tried 4
+  times; 5 companies failing in a row stop the run. One fetch runs at a time across the server and
+  the CLI. The evening run also works out every period's `availableFrom` again from new board
+  meetings.
+
 `HUB_JOBS=off` disables all of these (`hub data quality` still runs the checks on demand).
 
 ## Admin CLI
@@ -1221,6 +1333,9 @@ npm run hub -- data backup [--to ./backups] [--keep 7]
 npm run hub -- data import-tradex --db <Tradex .cache/market.db> [--screener <Tradex .cache/screener>] [--dry-run]
 npm run hub -- data quality [--full] [--check price_outlier] [--all] [--resolved] [--limit 40]
 npm run hub -- data calendar [holiday|session|remove YYYY-MM-DD ["name"]]   # the trading calendar
+npm run hub -- data fundamentals [status]                       # companies, periods, sources
+npm run hub -- data fundamentals import <dir> [--usd-inr 94.5]   # yfinance JSON dumps (SYMBOL.json)
+npm run hub -- data fundamentals fetch [--symbols A,B] [--min-turnover-cr 1] [--limit N] [--fresh-days 7] [--usd-inr 94.5] [--raw-dir <dir>]
 ```
 
 (In Docker: `docker compose exec hub node dist/cli.js data status`.)
@@ -1432,6 +1547,27 @@ Brings a Tradex install's stored data into the hub, without broker or NSE calls.
 - Each series and day is its own transaction; anything already in the hub is left alone, so a
   second run changes nothing and an interrupted run can simply be run again.
 
+### data fundamentals
+
+Company statements for [the value screen](#value-screen-data-fundamentals-liquidity-index-valuations).
+Both commands only write the database, so they run while the server runs.
+
+- `import <dir>` reads yfinance JSON dumps, one per company named after its NSE ticker (`TCS.json`,
+  `M&M.json`): `{"info": Ticker.info, "fin": Ticker.financials, "bs": .balance_sheet, "cf":
+  .cashflow, "qfin": .quarterly_financials}` (each table `{"YYYY-MM-DD": {"Total Revenue": n, …}}`;
+  `qbs`/`qcf` optional). The file's modification time is taken as the fetch time. Files without
+  statements (ETFs, funds) are skipped and listed; unreadable files are listed and the command exits 1.
+  Re-importing replaces each period's values and the profile and never deletes a period. The Dec
+  2026 seed (1,216 files) imports in ~2 s: 1,141 companies, ~4,900 annual and ~6,100 quarterly periods.
+- `fetch` asks Yahoo Finance (cookie + crumb, `quoteSummary` and `fundamentals-timeseries`, as
+  yfinance does; three requests a company) for `--symbols`, or for every stock trading ≥
+  `--min-turnover-cr` a day in the last stored session. Companies fetched in the last `--fresh-days`
+  (default 7) are skipped, so Ctrl-C and running it again resumes. `--limit N` asks at most N.
+  `--raw-dir` also writes each answer as a dump that `import` reads. Limits as in the
+  [refresh job](#background-jobs-in-the-server); refuses while another process is fetching.
+- `status` (the default): companies, periods, estimated availability dates, sources, and how many
+  stocks trading ≥ ₹1 cr a day have statements.
+
 ## Disk space
 
 Measured on a synthetic database shaped like the real thing (`hub.db` page sizes from SQLite's
@@ -1499,6 +1635,8 @@ free space and what the backups take.
 | `option_summaries` | (symbol, day) → kind, spot, lot, expiries; call/put OI, ΔOI and contracts over every expiry; iv30; flags; for the near and next expiry: expiry, forward, ATM strike, straddle, ATM/call/put IV, call–put IV spread, 25-delta put/call IV, max pain, call/put walls and their OI, call/put OI, strikes listed and usable, flags (migration 13; 12 is held for NSE reference history in review) |
 | `option_days` | F&O days whose option rows were read: `ok` / `holiday` / `mismatch`, rows, checked time, note |
 | `fo_participants` | (day, participant ∈ client/dii/fii/pro/total) → long and short contracts in index and stock futures, index and stock calls and puts, total long and short, as NSE printed them (migration 14); days asked for are in `nse_days` as `fo_participants` |
+| `fund_companies` | symbol → name, sector, industry, currency (after conversion), `reported_in`, Yahoo's label, the factor applied and how it was decided, the USD→INR rate, quote snapshot (market cap, trailing dividend yield, shares), stored periods, `fetched_at` (epoch ms), source (`yfinance_dump` / `yahoo`) (migration 15) |
+| `fund_periods` | (symbol, `annual`/`quarter`, period end) → `available_from`, `available_source` (`board_meeting` / `estimate`), values as JSON in rupees (`{"revenue": …}`) |
 | `calendar_days` | trading-calendar days added by hand (`hub data calendar`): day → `holiday` / `session`, name, session hours (minutes after IST midnight; null = regular) (migration 11; 10 is held for split/bonus work in review) |
 
 Other files in the data directory: `fyers-token.json` (mode 600, the broker access token),

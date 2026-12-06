@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { backupDb } from "./backup.js";
 import { gb, shortOfSpace } from "./disk.js";
@@ -6,6 +7,7 @@ import { calendarStatus, calendarWarnings, hhmm, parseHours } from "./calendar/c
 import { removeOverride, setOverride, syncCalendar } from "./calendar/store.js";
 import { brokerConfigured, loadConfig, secretValues } from "./config.js";
 import { openDb, type Db } from "./db.js";
+import { normalizeSymbol } from "./broker/symbols.js";
 import { checkAdjustments, REASONS } from "./history/adjustCheck.js";
 import { checkSeams } from "./history/seamCheck.js";
 import { factorStats, lastAdjustmentRun, listingFactors, rederiveAll } from "./history/adjustments.js";
@@ -15,8 +17,15 @@ import { createHub } from "./hub.js";
 import { ImportError, formatImportReport, importTradexLocked } from "./import/tradex.js";
 import { DEFAULT_INDICES, cancelJob, enqueueBackfill, enqueueJob, listJobs, maxYears, recoverJobs, runBackfill, validateBackfill, type Job, type NseHistoryParams } from "./jobs/backfill.js";
 import { HISTORY_DATASETS, HISTORY_LABEL, lastHistoryDay, runNseHistory, validateNseHistory } from "./jobs/nseHistory.js";
-import { createLogger } from "./log.js";
+import { FetchBusyError, fetchFundamentals, liquidSymbols, takeFetchLease } from "./fundamentals/fetch.js";
+import { importDumps } from "./fundamentals/importer.js";
+import type { Dump } from "./fundamentals/mapping.js";
+import type { FundamentalsSource } from "./fundamentals/source.js";
+import { fundamentalsStatus } from "./fundamentals/store.js";
+import { YahooSource } from "./fundamentals/yahoo.js";
+import { createLogger, type Logger } from "./log.js";
 import { acquireOwner, ownerPid } from "./owner.js";
+import { marketLiquidity } from "./reference/liquidity.js";
 import { listingOf, loadRenames, storedListing } from "./reference/renames.js";
 import { getUniverse } from "./reference/universe.js";
 import { brokerStatus, dataFreshness, dataMode, diskStatus } from "./status.js";
@@ -47,6 +56,9 @@ import { DAY_MS, isoDay, istParts, parseIsoDay } from "./time.js";
 //   npm run hub -- data history --check [--symbols A,B] [--tolerance 0.01] [--json]
 //   npm run hub -- data cancel <job id>
 //   npm run hub -- data backup [--to ./backups] [--keep 7]
+//   npm run hub -- data fundamentals [status]
+//   npm run hub -- data fundamentals import <dir of yfinance JSON dumps> [--usd-inr 94.5]
+//   npm run hub -- data fundamentals fetch [--symbols A,B] [--min-turnover-cr 1] [--limit N] [--fresh-days 7] [--usd-inr 94.5] [--raw-dir <dir>]
 //   npm run hub -- data import-tradex --db ../tradex/.cache/market.db [--screener ../tradex/.cache/screener] [--dry-run]
 //
 // A backfill or NSE history download runs in this process when no hub server
@@ -67,6 +79,9 @@ const USAGE = `Usage:
   hub data cancel <job id>
   hub data backup [--to <dir>] [--keep N]
   hub data import-tradex --db <market.db> [--screener <dir>] [--dry-run]
+  hub data fundamentals [status]
+  hub data fundamentals import <dir> [--usd-inr 94.5]
+  hub data fundamentals fetch [--symbols A,B,…] [--min-turnover-cr 1] [--limit N] [--fresh-days 7] [--usd-inr 94.5] [--raw-dir <dir>]
   hub data quality [--full] [--check <name>] [--all] [--resolved] [--limit N]
   hub data calendar [--from YYYY-MM-DD] [--to YYYY-MM-DD]
   hub data calendar holiday|session YYYY-MM-DD "name" [--hours HH:MM-HH:MM]
@@ -196,6 +211,120 @@ function calendarCommand(db: Db, rest: string[]): number {
   return 0;
 }
 
+function positive(rest: string[], name: string, fallback: number, whole = false): number {
+  const raw = flag(rest, name);
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || (whole && !Number.isInteger(value))) throw new Error(`${name} must be ${whole ? "a whole number" : "a number"}, 0 or more.`);
+  return value;
+}
+
+/** A source that also writes each company's dump to `dir` (SYMBOL.json, the shape `fundamentals import` reads). */
+function savingSource(source: FundamentalsSource, dir: string): FundamentalsSource {
+  mkdirSync(dir, { recursive: true });
+  return {
+    name: source.name,
+    async fetchCompany(symbol: string): Promise<Dump | null> {
+      const dump = await source.fetchCompany(symbol);
+      if (dump) writeFileSync(path.join(dir, `${symbol}.json`), JSON.stringify(dump));
+      return dump;
+    },
+  };
+}
+
+/**
+ * `data fundamentals`: company statements for Tradex's value screen
+ * (src/fundamentals). `import` reads yfinance JSON dumps; `fetch` asks Yahoo
+ * (≤ 2 requests at a time, ≥ 0.5 s apart, a minute's pause after a 429),
+ * skipping companies fetched in the last --fresh-days. Both only write the
+ * database, so they work while the server runs (one fetch at a time).
+ */
+async function fundamentalsCommand(db: Db, rest: string[], usdInrDefault: number, log: Logger): Promise<number> {
+  const [verb = "status", ...more] = rest;
+  const usdInr = positive(more, "--usd-inr", usdInrDefault);
+  if (verb === "import") {
+    const dir = more.find((arg, i) => !arg.startsWith("--") && !more[i - 1]?.startsWith("--"));
+    if (!dir) {
+      console.error("hub data fundamentals import needs a directory of SYMBOL.json files.");
+      return 1;
+    }
+    const report = importDumps(db, path.resolve(dir), { usdInr, progress: (done, total) => process.stderr.write(`\r${done}/${total} files   `) });
+    process.stderr.write("\r");
+    console.log(`Imported ${report.imported} of ${report.files} files in ${(report.ms / 1000).toFixed(1)} s: ${report.annual} annual and ${report.quarterly} quarterly periods.`);
+    if (report.converted.length) console.log(`Converted to rupees at ${usdInr}: ${report.converted.map((c) => c.symbol).join(", ")}.`);
+    if (report.relabelled.length) console.log(`Labelled as another currency but found to be in rupees: ${report.relabelled.join(", ")}.`);
+    if (report.skipped.length) console.log(`Skipped ${report.skipped.length} without statements (ETFs, funds): ${report.skipped.slice(0, 12).join(", ")}${report.skipped.length > 12 ? " …" : ""}.`);
+    for (const bad of report.bad) console.log(`  ! ${bad.file}: ${bad.reason}`);
+    return report.bad.length ? 1 : 0;
+  }
+  if (verb === "fetch") {
+    const today = istParts(Date.now()).day;
+    const symbolsRaw = flag(more, "--symbols");
+    const minCr = positive(more, "--min-turnover-cr", 1);
+    const symbols = symbolsRaw ? symbolsRaw.split(",").map((s) => normalizeSymbol(s)).filter((s): s is string => s !== null) : liquidSymbols(db, minCr, today);
+    if (!symbols.length) {
+      console.error(symbolsRaw ? "--symbols must be NSE tickers." : "No stored cash bhavcopy to pick liquid stocks from; give --symbols.");
+      return 1;
+    }
+    const limitRaw = flag(more, "--limit");
+    const limit = limitRaw === undefined ? undefined : positive(more, "--limit", 0, true);
+    const freshDays = positive(more, "--fresh-days", 7);
+    const rawDir = flag(more, "--raw-dir");
+    let source: FundamentalsSource = new YahooSource({ log });
+    if (rawDir) source = savingSource(source, path.resolve(rawDir));
+    let release: () => void;
+    try {
+      release = takeFetchLease(db);
+    } catch (error) {
+      if (error instanceof FetchBusyError) {
+        console.error(error.message);
+        return 1;
+      }
+      throw error;
+    }
+    let stopping = false;
+    const stop = () => {
+      stopping = true;
+      console.log("\nStopping after the companies in flight…");
+    };
+    process.once("SIGINT", stop);
+    console.log(`Fetching up to ${limit ?? symbols.length} of ${symbols.length} companies from Yahoo (fresh within ${freshDays} days are skipped). Ctrl-C stops; run again to resume.`);
+    try {
+      const report = await fetchFundamentals({ db, source, log }, {
+        symbols,
+        usdInr,
+        freshDays,
+        limit,
+        shouldStop: () => stopping,
+        progress: (done, total, symbol, outcome) => process.stderr.write(`\r${done}/${total} ${symbol.padEnd(14)} ${outcome.padEnd(14)}`),
+      });
+      process.stderr.write("\n");
+      console.log(`Stored ${report.stored.length}, without statements ${report.noStatements.length}, unknown to Yahoo ${report.unknown.length}, failed ${report.failed.length}; ${report.fresh} skipped as fresh.`);
+      if (report.unknown.length) console.log(`Unknown: ${report.unknown.slice(0, 20).join(", ")}`);
+      for (const failure of report.failed.slice(0, 20)) console.log(`  ! ${failure.symbol}: ${failure.error}`);
+      if (report.stopped === "failures") console.log("Stopped: Yahoo kept refusing. Try again later; fetched companies are kept.");
+      return report.failed.length || report.stopped === "failures" ? 1 : 0;
+    } finally {
+      process.off("SIGINT", stop);
+      release();
+    }
+  }
+  if (verb === "status") {
+    const status = fundamentalsStatus(db);
+    console.log(`Fundamentals: ${status.withStatements} companies with statements (${status.companies} profiles), ${status.annualPeriods} annual and ${status.quarterlyPeriods} quarterly periods; ${status.estimated} with an estimated availability date.`);
+    console.log(`Sources: ${Object.entries(status.sources).map(([name, n]) => `${name} ${n}`).join(", ") || "none"}. Converted from dollars: ${status.converted}. Fetched ${fmt(status.oldestFetch)} → ${fmt(status.newestFetch)}.`);
+    const liquid = marketLiquidity(db, istParts(Date.now()).day, 1);
+    if (liquid) {
+      const have = new Set((db.prepare("select symbol from fund_companies where periods > 0").pluck().all() as string[]));
+      const missing = liquid.rows.filter((row) => !have.has(row.symbol));
+      console.log(`Stocks trading ≥ ₹1 cr a day on ${isoDay(liquid.day)}: ${liquid.rows.length}, ${liquid.rows.length - missing.length} with statements.`);
+    }
+    return 0;
+  }
+  console.log(USAGE);
+  return 1;
+}
+
 const jobTitle = (job: Job) =>
   job.kind === "nse_history"
     ? `NSE history ${job.params.from} → ${job.params.to} (${job.params.datasets.map((dataset) => HISTORY_LABEL[dataset]).join(", ")})`
@@ -312,6 +441,7 @@ async function data(db: Db, action: string, rest: string[]): Promise<number> {
   }
 
   if (action === "quality") return quality(db, rest);
+  if (action === "fundamentals") return fundamentalsCommand(db, rest, config.fundamentals.usdInr, log);
   if (action === "calendar") return calendarCommand(db, rest);
 
   if (action === "status") {

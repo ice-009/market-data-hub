@@ -12,6 +12,7 @@ import { errorBody, type HubEnv } from "./common.js";
 import { adjustmentRoutes } from "./routes/adjustments.js";
 import { calendarRoutes } from "./routes/calendar.js";
 import { candleRoutes } from "./routes/candles.js";
+import { fundamentalsRoutes } from "./routes/fundamentals.js";
 import { optionRoutes } from "./routes/options.js";
 import { participantRoutes } from "./routes/participants.js";
 import { pointInTimeRoutes } from "./routes/pointInTime.js";
@@ -109,6 +110,7 @@ export function createApp(deps: AppDeps) {
   qualityRoutes(app, deps.hub);
   optionRoutes(app, deps.hub);
   participantRoutes(app, deps.hub);
+  fundamentalsRoutes(app, deps.hub);
   // The live routes share one fan-out per hub (keyed on hub.live.deps); the hub closes their streams at shutdown.
   deps.hub.live.attach(liveRoutes(app, live));
 
