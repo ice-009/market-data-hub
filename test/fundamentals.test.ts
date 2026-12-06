@@ -298,10 +298,12 @@ describe("market liquidity", () => {
       GAPPY: { value: (i) => (i % 2 ? 3e7 : null) }, // trades every other day: median of the days it traded
       SME: { series: "SM", value: () => 1e9 },
       SLEEPY: { value: (i) => (i === 69 ? null : 1e9) }, // not traded on the last day
+      IMPORTED: { series: "EQ/BE", value: () => 2e7 }, // a day imported from Tradex: series unknown, still counts
     });
     const all = marketLiquidity(t.db, d("2026-12-06"))!;
     expect(isoDay(all.day)).toBe("2026-12-02");
-    expect(all.rows.map((r) => r.symbol)).toEqual(["BIG", "GAPPY"]);
+    expect(all.rows.map((r) => r.symbol)).toEqual(["BIG", "GAPPY", "IMPORTED"]);
+    expect(all.rows[2]).toMatchObject({ series: "EQ/BE", turnoverCr: 2 });
     // BIG: 1..60 crore over the window → median 30.5.
     expect(all.rows[0]).toEqual({ symbol: "BIG", series: "EQ", close: 10, turnoverCr: 30.5, sessions: 70, delivPct: 48.5 });
     expect(all.rows[1]).toMatchObject({ symbol: "GAPPY", turnoverCr: 3, sessions: 35, delivPct: null });
@@ -338,13 +340,14 @@ describe("index valuations", () => {
     index(t.db, "2016-01-01", "Nifty 50", null, null, null); // nothing to serve that day
     const series = indexValuations(t.db, Number.MIN_SAFE_INTEGER, d("2026-12-31"));
     expect(Object.keys(series)).toEqual(["Nifty 50"]);
-    expect(series["Nifty 50"]).toEqual({ days: [d("2015-11-05"), d("2015-11-06")], pe: [21, 21.5], pb: [3, 3], dy: [1.2, 1.2] });
+    // Every stored day is served: 1 Jan 2016 has only its close.
+    expect(series["Nifty 50"]).toEqual({ days: [d("2015-11-05"), d("2015-11-06"), d("2016-01-01")], close: [100, 100, 100], pe: [21, 21.5, null], pb: [3, 3, null], dy: [1.2, 1.2, null] });
     const named = indexValuations(t.db, Number.MIN_SAFE_INTEGER, d("2026-12-31"), ["cnx nifty", "nifty50 shariah"]);
     expect(Object.keys(named).sort()).toEqual(["NIFTY50 Shariah", "Nifty 50"]);
     expect(named["NIFTY50 Shariah"].pe).toEqual([null, null]);
 
     const res = await get("/v1/indices/valuations?names=Nifty%2050&from=2015-11-06&to=2015-12-31");
-    expect(res.body).toEqual({ series: { "Nifty 50": { days: ["2015-11-06"], pe: [21.5], pb: [3], dy: [1.2] } } });
+    expect(res.body).toEqual({ series: { "Nifty 50": { days: ["2015-11-06"], close: [100], pe: [21.5], pb: [3], dy: [1.2] } } });
     expect((await get("/v1/indices/valuations?from=2016-01-02&to=2016-01-01")).status).toBe(400);
   });
 });

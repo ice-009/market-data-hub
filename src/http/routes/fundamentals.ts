@@ -125,7 +125,7 @@ export function fundamentalsRoutes(app: Hono<HubEnv>, hub: Hub) {
     }
     const series = indexValuations(hub.db, range.from, range.to, names);
     return c.json({
-      series: Object.fromEntries(Object.entries(series).map(([name, s]) => [name, { days: s.days.map(isoDay), pe: s.pe, pb: s.pb, dy: s.dy }])),
+      series: Object.fromEntries(Object.entries(series).map(([name, s]) => [name, { days: s.days.map(isoDay), close: s.close, pe: s.pe, pb: s.pb, dy: s.dy }])),
     });
   });
 }

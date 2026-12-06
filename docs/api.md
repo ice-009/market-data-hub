@@ -31,7 +31,7 @@ symbols).
 | `GET /v1/calendar[?from&to]` | history | trading days, holidays and special sessions: NSE's holiday circular + what its archive shows |
 | `GET /v1/market/regime[?universe]` | history | stored daily candles + cash bhavcopy |
 | `GET /v1/indices` | history | NSE index file (`ind_close_all`); synthetic baskets from the cash bhavcopy |
-| `GET /v1/indices/valuations[?names&from&to]` | history | NSE index file: daily P/E, P/B, dividend yield |
+| `GET /v1/indices/valuations[?names&from&to]` | history | NSE index file: daily close, P/E, P/B, dividend yield |
 | `GET /v1/fundamentals/latest[?asOf&symbols]` | history | company statements (yfinance dumps, Yahoo Finance), point in time |
 | `GET /v1/fundamentals?symbols[&asOf]` | history | company statements, every stored period |
 | `GET /v1/market/liquidity[?asOf&minCr]` | history | the stored cash bhavcopies |
@@ -713,7 +713,8 @@ Both answer 503 `not_ready` until something is stored (`hub data fundamentals im
 
 ### GET /v1/market/liquidity[?asOf=YYYY-MM-DD][&minCr=1]
 
-Every stock in the `EQ`, `BE` or `BZ` series of the cash bhavcopy of `asOf`, or of the last stored
+Every stock in the `EQ`, `BE` or `BZ` series of the cash bhavcopy (or `EQ/BE`, the series of days
+imported from Tradex, whose series isn't known) of `asOf`, or of the last stored
 session before it (`asOf` in the answer is that session), most traded first:
 
 ```json
@@ -729,10 +730,12 @@ for a day, then come from memory.
 
 ### GET /v1/indices/valuations[?names=Nifty 50,Nifty Bank][&from&to]
 
-NSE's daily P/E, P/B and dividend yield per index from its index file, columnar, oldest first:
+NSE's daily close, P/E, P/B and dividend yield per index from its index file, columnar, oldest
+first. Every stored day is served; the close is always there, so factor indices without candles
+(NIFTY500 Value 50, Quality 30…) still have a price history:
 
 ```json
-{ "series": { "Nifty 50": { "days": ["2012-02-21", "…"], "pe": [17.9, "…"], "pb": [3.1, "…"], "dy": [1.4, "…"] } } }
+{ "series": { "Nifty 50": { "days": ["2012-02-21", "…"], "close": [5607.15, "…"], "pe": [17.9, "…"], "pb": [3.1, "…"], "dy": [1.4, "…"] } } }
 ```
 
 An index the hub serves (see below) is one series across NSE's renames ("CNX Nifty" → "Nifty 50"),

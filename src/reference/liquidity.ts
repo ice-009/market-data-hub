@@ -1,19 +1,23 @@
 import type { Db } from "../db.js";
 import { lastOkDay } from "../nse/store.js";
+import { IMPORTED_SERIES } from "../import/tradex.js";
 import { indexSymbolForName, indexInfo } from "./indices.js";
 
 // Market-wide lists for Tradex's value screen (market-data-hub#65), from what
 // the hub already stores:
 //   - liquidity: every stock traded on a session in the EQ, BE or BZ series of
-//     NSE's cash bhavcopy, with its median traded value over the last 60
+//     NSE's cash bhavcopy (and "EQ/BE", the series of the days imported from
+//     Tradex — 21 Sep to 6 Nov 2026 on the maintainer's hub — whose series
+//     isn't known), with its median traded value over the last 60
 //     sessions (close × volume, ₹ crore), how many sessions it has traded in
 //     all up to that day, and its delivery %;
-//   - index valuations: NSE's daily P/E, P/B and dividend yield per index
-//     (its index file, index_closes), as columns.
+//   - index valuations: NSE's daily close, P/E, P/B and dividend yield per
+//     index (its index file, index_closes), as columns. The close lets factor
+//     indices that have no candles (NIFTY500 Value 50, Quality 30…) show returns.
 // Both are point in time: nothing after the day asked for is read.
 
 export const LIQUIDITY_SESSIONS = 60;
-export const LIQUIDITY_SERIES = ["EQ", "BE", "BZ"] as const;
+export const LIQUIDITY_SERIES = ["EQ", "BE", "BZ", IMPORTED_SERIES] as const;
 const CRORE = 1e7;
 
 export interface LiquidityRow {
@@ -79,6 +83,7 @@ export function marketLiquidity(db: Db, asOf: number, minCr = 0): Liquidity | nu
 
 export interface ValuationSeries {
   days: number[];
+  close: Array<number | null>;
   pe: Array<number | null>;
   pb: Array<number | null>;
   dy: Array<number | null>;
@@ -92,7 +97,7 @@ const normalize = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase
  * series across NSE's renames ("CNX Nifty" → "Nifty 50") under its current
  * name; any other under the newest spelling NSE printed (names match ignoring
  * case). `names` picks indices by any of their names; without it, every index
- * with a P/E. Days with none of the three are left out.
+ * with a P/E. Every stored day is served (its close is always there).
  */
 export function indexValuations(db: Db, from: number, to: number, names?: readonly string[]): Record<string, ValuationSeries> {
   let filter = "";
@@ -104,17 +109,18 @@ export function indexValuations(db: Db, from: number, to: number, names?: readon
     args.push(JSON.stringify(symbols), JSON.stringify(names.map(normalize)));
   }
   const rows = db
-    .prepare(`select day, name, symbol, pe, pb, div_yield from index_closes where day between ? and ? and (pe is not null or pb is not null or div_yield is not null)${filter} order by day`)
+    .prepare(`select day, name, symbol, c, pe, pb, div_yield from index_closes where day between ? and ?${filter} order by day`)
     .raw()
-    .iterate(...args) as IterableIterator<[number, string, string | null, number | null, number | null, number | null]>;
+    .iterate(...args) as IterableIterator<[number, string, string | null, number | null, number | null, number | null, number | null]>;
   const groups = new Map<string, { label: string; series: ValuationSeries; hasPe: boolean }>();
-  for (const [day, name, symbol, pe, pb, dy] of rows) {
+  for (const [day, name, symbol, close, pe, pb, dy] of rows) {
     const key = symbol ?? normalize(name);
     let group = groups.get(key);
-    if (!group) groups.set(key, (group = { label: name, series: { days: [], pe: [], pb: [], dy: [] }, hasPe: false }));
+    if (!group) groups.set(key, (group = { label: name, series: { days: [], close: [], pe: [], pb: [], dy: [] }, hasPe: false }));
     if (!symbol) group.label = name; // the newest spelling (rows come oldest first)
     if (group.series.days.at(-1) === day) continue;
     group.series.days.push(day);
+    group.series.close.push(close);
     group.series.pe.push(pe);
     group.series.pb.push(pb);
     group.series.dy.push(dy);
