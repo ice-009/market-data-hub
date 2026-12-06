@@ -6,6 +6,7 @@ import { syncCalendar } from "./calendar/store.js";
 import { FyersClient } from "./broker/fyers.js";
 import { FyersAuth } from "./broker/fyersAuth.js";
 import { BrokerGate } from "./broker/gate.js";
+import { YahooSource } from "./fundamentals/yahoo.js";
 import { ArchiveHistory } from "./history/fromArchive.js";
 import { HistoryQueue } from "./history/queue.js";
 import { HistoryService } from "./history/service.js";
@@ -92,7 +93,14 @@ export function createHub(options: HubOptions): Hub {
     return blocked();
   };
   hub.nse = { db, nse: new NseClient({ log, fetch: options.fetch, clock }), log, urls: config.nse, clock, disk: { dir: config.dataDir, minFreeBytes: config.diskMinBytes }, endOfDay: mode === "end_of_day" } satisfies NseContext;
-  hub.scheduler = new Scheduler({ nse: hub.nse, backfill: { db, history: hub.history, log, clock }, log, ...(config.backupDir ? { backup: { db, dir: config.backupDir, keep: config.backupKeep, minFreeBytes: config.diskMinBytes } } : {}) });
+  hub.scheduler = new Scheduler({
+    nse: hub.nse,
+    backfill: { db, history: hub.history, log, clock },
+    log,
+    ...(config.backupDir ? { backup: { db, dir: config.backupDir, keep: config.backupKeep, minFreeBytes: config.diskMinBytes } } : {}),
+    // Company fundamentals from Yahoo (src/fundamentals), only when HUB_FUNDAMENTALS=on.
+    ...(config.fundamentals.refresh ? { fundamentals: { source: new YahooSource({ log, fetch: options.fetch, clock }), usdInr: config.fundamentals.usdInr, minTurnoverCr: config.fundamentals.minTurnoverCr } } : {}),
+  });
   hub.live = new LiveService({ config, db, log, clock, client, auth, test: options.live });
   return hub;
 }

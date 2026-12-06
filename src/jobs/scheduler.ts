@@ -1,6 +1,9 @@
 import { backupDb, backupDue, listBackups } from "../backup.js";
 import { DiskSpaceError } from "../disk.js";
-import type { Db } from "../db.js";
+import { readKv, writeKv, type Db } from "../db.js";
+import { FetchBusyError, fetchFundamentals, liquidSymbols, recentResultSymbols, takeFetchLease } from "../fundamentals/fetch.js";
+import type { FundamentalsSource } from "../fundamentals/source.js";
+import { deriveAvailability } from "../fundamentals/store.js";
 import { refreshBaskets } from "../history/baskets.js";
 import { syncIndexSeries } from "../history/fromIndices.js";
 import type { Logger } from "../log.js";
@@ -9,7 +12,7 @@ import { latestBan, readRuns, type DatasetName, type DatasetRun } from "../nse/s
 import { logFindings, runQuality, type QualityHooks } from "../quality/run.js";
 import { isMarketOpen, isTradingDay, nextTradingDay } from "../calendar/calendar.js";
 import { forgetUnlistedHolidays, syncCalendar } from "../calendar/store.js";
-import { DAY_MS, MINUTE_MS, istDayStart, istParts } from "../time.js";
+import { DAY_MS, MINUTE_MS, isoDay, istDayStart, istParts } from "../time.js";
 import { nextRunnableJob, recoverJobs, runBackfill, type BackfillDeps } from "./backfill.js";
 import { runNseHistory } from "./nseHistory.js";
 
@@ -28,6 +31,12 @@ import { runNseHistory } from "./nseHistory.js";
 //   - queued jobs, one at a time: broker backfills (`hub data backfill`) and
 //     NSE history downloads (`hub data nse-history`).
 //   - a nightly database backup when HUB_BACKUP_DIR is set (src/backup.ts).
+//   - company fundamentals from Yahoo when HUB_FUNDAMENTALS=on (src/fundamentals):
+//     in the evening window, every liquid stock once a week (companies fetched
+//     in the last FUNDAMENTALS_FRESH_DAYS skipped, so a stopped run resumes),
+//     and each evening the companies whose results board meeting was 2–10
+//     days ago. Each evening the periods' availability is derived again from
+//     the PR zips' board meetings, which are announced ahead.
 //   - the data-quality checks (src/quality/run.ts) every minute, and right
 //     after an evening import: each round checks what changed (new days from
 //     the evening run or an archive download) within QUALITY_BUDGET_MS
@@ -51,6 +60,34 @@ export const EVENING_TO_MIN = 23 * 60 + 30;
 /** Data-quality work per scheduler round (ms; better-sqlite3 blocks while it runs), and in market hours. */
 export const QUALITY_BUDGET_MS = 1500;
 export const QUALITY_MARKET_BUDGET_MS = 250;
+/** The weekly fundamentals refresh: how often, what it skips, and how long after a failed one it tries again. */
+export const FUNDAMENTALS_WEEK_MS = 7 * DAY_MS;
+export const FUNDAMENTALS_FRESH_DAYS = 6;
+export const FUNDAMENTALS_RETRY_MS = 6 * 60 * MINUTE_MS;
+const FUNDAMENTALS_KV = "fundamentals.refresh";
+
+/** The fundamentals refresh's state (kv `fundamentals.refresh`). */
+export interface FundamentalsRefreshState {
+  /** The last weekly run that went through (not stopped). */
+  weeklyAt: number | null;
+  /** The last weekly run started. */
+  weeklyTriedAt: number | null;
+  /** The last evening the results-driven refresh ran. */
+  resultsAt: number | null;
+  last?: { kind: "weekly" | "results"; at: number; asked: number; stored: number; failed: number; stopped: string | null };
+}
+
+/** Which fundamentals refreshes are due now (evening window only). Pure. */
+export function fundamentalsDue(now: number, state: FundamentalsRefreshState): Array<"weekly" | "results"> {
+  const { day, minutes } = istParts(now);
+  if (minutes < EVENING_FROM_MIN || minutes >= EVENING_TO_MIN) return [];
+  const due: Array<"weekly" | "results"> = [];
+  const eveningStart = istDayStart(day) + EVENING_FROM_MIN * MINUTE_MS;
+  if (state.resultsAt === null || state.resultsAt < eveningStart) due.push("results");
+  if ((state.weeklyAt === null || now - state.weeklyAt >= FUNDAMENTALS_WEEK_MS) && (state.weeklyTriedAt === null || now - state.weeklyTriedAt >= FUNDAMENTALS_RETRY_MS)) due.push("weekly");
+  return due;
+}
+
 /** The ban list for the next session appears in the evening; it's worth asking for from here on. */
 const BAN_NEXT_DAY_FROM_MIN = 18 * 60;
 
@@ -108,6 +145,8 @@ export interface SchedulerDeps {
   backup?: { db: Db; dir: string; keep: number; minFreeBytes: number; free?: (dir: string) => number | null };
   /** Corporate actions and price adjustments for the data-quality checks (none yet: market-data-hub#20). */
   quality?: QualityHooks;
+  /** The fundamentals refresh; absent unless HUB_FUNDAMENTALS=on. */
+  fundamentals?: { source: FundamentalsSource; usdInr: number; minTurnoverCr: number };
 }
 
 export class Scheduler {
@@ -115,6 +154,7 @@ export class Scheduler {
   private nseBusy = false;
   private jobBusy = false;
   private backupBusy = false;
+  private fundamentalsBusy = false;
   private backupRetryAt = 0;
   private stopping = false;
   private derivedChecked = false;
@@ -136,7 +176,7 @@ export class Scheduler {
   /** One round: start NSE refreshes and a queued job if due (each runs in the background). */
   async tick() {
     this.qualityRound();
-    await Promise.all([this.nseRound(), this.jobRound(), this.backupRound()]);
+    await Promise.all([this.nseRound(), this.jobRound(), this.backupRound(), this.fundamentalsRound()]);
   }
 
   /** Data-quality checks for whatever changed since the last round, within the round's budget. Never throws. */
@@ -167,6 +207,49 @@ export class Scheduler {
       else this.deps.log.error("database backup failed", { error });
     } finally {
       this.backupBusy = false;
+    }
+  }
+
+  /** The fundamentals refresh, when configured and due. Never throws. */
+  async fundamentalsRound() {
+    const fundamentals = this.deps.fundamentals;
+    if (!fundamentals || this.fundamentalsBusy || this.stopping) return;
+    const { db, clock } = this.deps.nse;
+    const empty: FundamentalsRefreshState = { weeklyAt: null, weeklyTriedAt: null, resultsAt: null };
+    const state = { ...empty, ...readKv<FundamentalsRefreshState>(db, FUNDAMENTALS_KV) };
+    const due = fundamentalsDue(clock(), state);
+    if (!due.length) return;
+    this.fundamentalsBusy = true;
+    let release: (() => void) | null = null;
+    try {
+      release = takeFetchLease(db, clock());
+      for (const kind of due) {
+        if (this.stopping) break;
+        const now = clock();
+        const today = istParts(now).day;
+        if (kind === "results") deriveAvailability(db);
+        const symbols = kind === "weekly" ? liquidSymbols(db, fundamentals.minTurnoverCr, today) : recentResultSymbols(db, today);
+        if (kind === "weekly") {
+          state.weeklyTriedAt = now;
+          writeKv(db, FUNDAMENTALS_KV, state, now);
+        }
+        const report = await fetchFundamentals(
+          { db, source: fundamentals.source, log: this.deps.log, clock },
+          { symbols, usdInr: fundamentals.usdInr, freshDays: kind === "weekly" ? FUNDAMENTALS_FRESH_DAYS : 0, shouldStop: () => this.stopping },
+        );
+        if (kind === "weekly" && report.stopped === null) state.weeklyAt = now;
+        if (kind === "results") state.resultsAt = now;
+        state.last = { kind, at: now, asked: report.asked, stored: report.stored.length, failed: report.failed.length, stopped: report.stopped };
+        writeKv(db, FUNDAMENTALS_KV, state, clock());
+        if (report.asked) this.deps.log.info("fundamentals refreshed", { kind, day: isoDay(today), asked: report.asked, stored: report.stored.length, noStatements: report.noStatements.length, unknown: report.unknown.length, failed: report.failed.length, stopped: report.stopped });
+        if (report.stopped === "failures") break;
+      }
+    } catch (error) {
+      if (error instanceof FetchBusyError) this.deps.log.debug("fundamentals refresh skipped", { reason: error.message });
+      else this.deps.log.error("fundamentals refresh failed", { error });
+    } finally {
+      release?.();
+      this.fundamentalsBusy = false;
     }
   }
 

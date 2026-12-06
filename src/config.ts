@@ -1,5 +1,6 @@
 import path from "node:path";
 import { normalizeSymbol } from "./broker/symbols.js";
+import { DEFAULT_USD_INR } from "./fundamentals/mapping.js";
 
 // Configuration comes from the environment (a `.env` file in development, the
 // container's environment in Docker). Broker credentials are kept apart in
@@ -44,6 +45,13 @@ export interface Config {
   diskMinBytes: number;
   /** End-of-day mode (no broker): years of NSE archive the server downloads on its own (HUB_EOD_HISTORY_YEARS; 0 = none). */
   eodHistoryYears: number;
+  /**
+   * Company fundamentals from Yahoo Finance (src/fundamentals): the server's
+   * weekly refresh runs only with HUB_FUNDAMENTALS=on. usdInr converts
+   * US-dollar reporters (HUB_USD_INR); minTurnoverCr picks which stocks the
+   * refresh asks about (HUB_FUNDAMENTALS_MIN_TURNOVER_CR, ₹ crore a day).
+   */
+  fundamentals: { refresh: boolean; usdInr: number; minTurnoverCr: number };
   fyers: FyersConfig;
   /** NSE hosts (overridable for testing against a local server). */
   nse: { archiveUrl: string };
@@ -78,6 +86,15 @@ function gigabytes(env: NodeJS.ProcessEnv, name: string, fallback: number, max: 
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0 || value > max) throw new ConfigError(`${name} must be a number of GB from 0 to ${max} (got "${raw}").`);
   return Math.round(value * 1e9);
+}
+
+/** A positive decimal number. */
+function decimal(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || value > max) throw new ConfigError(`${name} must be a number from ${min} to ${max} (got "${raw}").`);
+  return value;
 }
 
 function onOff(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
@@ -142,6 +159,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     diskWarnBytes,
     diskMinBytes,
     eodHistoryYears: int(env, "HUB_EOD_HISTORY_YEARS", 2, 0, 35),
+    fundamentals: {
+      refresh: onOff(env, "HUB_FUNDAMENTALS", false),
+      usdInr: decimal(env, "HUB_USD_INR", DEFAULT_USD_INR, 1, 1000),
+      minTurnoverCr: decimal(env, "HUB_FUNDAMENTALS_MIN_TURNOVER_CR", 1, 0, 100_000),
+    },
     fyers: fyersConfig(env),
     nse: {
       archiveUrl: (env.NSE_ARCHIVE_URL || "https://nsearchives.nseindia.com").replace(/\/+$/, ""),

@@ -20,6 +20,7 @@ import Database from "better-sqlite3";
 //  12  past reference data     lot_derived (lots before 8 Jul 2024); the ban list's days in nse_days; see src/nse/lotHistory.ts
 //  13  option summaries        option_summaries, option_days (from the F&O bhavcopy); see src/nse/optionStore.ts
 //  14  participant OI          fo_participants (NSE's participant-wise open interest); see src/nse/participantStore.ts
+//  15  fundamentals            fund_companies, fund_periods (company statements, point in time); see src/fundamentals/store.ts
 
 export type Db = Database.Database;
 
@@ -365,6 +366,39 @@ const MIGRATIONS: Array<string | undefined> = [
      opt_stk_call_short real not null, opt_stk_put_short real not null,
      total_long real not null, total_short real not null,
      primary key (day, participant)
+   ) without rowid;`,
+  // Company fundamentals (market-data-hub#65): a profile per NSE symbol and its
+  // annual and quarterly statement periods, values as JSON in rupees.
+  // available_from: the first day a period's numbers were public (a results
+  // board meeting + 1, or SEBI's deadline); reads as of a day never see a
+  // period before it. fetched_at is epoch ms, the rest are day keys.
+  `create table fund_companies (
+     symbol text primary key,
+     name text,
+     sector text,
+     industry text,
+     currency text not null,
+     reported_in text not null,
+     labelled_currency text,
+     fx_factor real not null,
+     fx_basis text not null,
+     usd_inr real,
+     market_cap real,
+     dividend_yield real,
+     shares_outstanding real,
+     periods integer not null,
+     fetched_at integer not null,
+     source text not null,
+     updated_at integer not null
+   );
+   create table fund_periods (
+     symbol text not null,
+     period_type text not null check (period_type in ('annual', 'quarter')),
+     period_end integer not null,
+     available_from integer not null,
+     available_source text not null check (available_source in ('board_meeting', 'estimate')),
+     vals text not null,
+     primary key (symbol, period_type, period_end)
    ) without rowid;`,
 ];
 
