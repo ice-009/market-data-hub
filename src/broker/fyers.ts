@@ -175,7 +175,7 @@ export class FyersClient implements QuoteFetcher {
    */
   async history(symbol: string, resolution: Resolution, fromDay: number, toDay: number, priority: Priority): Promise<HistoryResult> {
     const daily = resolution === "D";
-    const chunks = planChunks(fromDay, toDay, CHUNK_DAYS[daily ? "daily" : "intraday"]);
+    const chunks = planChunks(fromDay, toDay, resolution === "5" ? 99 : CHUNK_DAYS[daily ? "daily" : "intraday"]);
     const bars: Bar[] = [];
     let coveredFromDay = toDay + DAY_MS;
     for (const [index, chunk] of chunks.entries()) {

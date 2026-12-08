@@ -69,6 +69,7 @@ const USAGE = `Usage:
   hub keys create <name> --scopes history,live,fo[,admin]
   hub keys list
   hub keys revoke <id>
+  hub data intraday-backfill --tf 5m --days 365 --set fo [--force]
   hub data backfill --tf 1d|15m|5m [--years N] [--symbols SBIN,INFY,…]
   hub data nse-history [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--only cash|fo|pr|indices|ban|participants|options]
   hub data lots [SYMBOL …] [--derive] [--check]
@@ -336,13 +337,19 @@ async function data(db: Db, action: string, rest: string[]): Promise<number> {
   // Hub internals log to stderr at warn level so the CLI's own output stays readable.
   const log = createLogger({ level: "warn", secrets: secretValues(config.secrets), write: (line) => process.stderr.write(`${line}\n`) });
 
-  if (action === "backfill") {
-    const tf = (flag(rest, "--tf") ?? "1d") as BaseTf;
+  if (action === "backfill" || action === "intraday-backfill") {
+    const intraday = action === "intraday-backfill";
+    const tf = (flag(rest, "--tf") ?? (intraday ? "5m" : "1d")) as BaseTf;
     const yearsRaw = flag(rest, "--years");
     const years = yearsRaw === undefined ? (tf in BASE ? maxYears(tf) : 1) : Number(yearsRaw);
     const symbolsRaw = flag(rest, "--symbols");
     const symbols = symbolsRaw ? [...new Set(symbolsRaw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean))] : null;
-    const params = { tf, years, symbols };
+    const days = Number(flag(rest, "--days") ?? 365);
+    if (intraday && (tf !== "5m" || !Number.isInteger(days) || days < 1 || days > 365 || (flag(rest, "--set") ?? "fo") !== "fo" || symbolsRaw || yearsRaw)) {
+      console.error("Use --tf 5m --set fo and --days from 1 through 365.");
+      return 1;
+    }
+    const params = intraday ? { tf, years: days / 365, symbols: getUniverse(db, "fno").members.map(m => m.symbol), intraday: { days, force: rest.includes("--force") } } : { tf, years, symbols };
     const invalid = validateBackfill(params);
     if (invalid) {
       console.error(invalid);
@@ -376,7 +383,7 @@ async function data(db: Db, action: string, rest: string[]): Promise<number> {
     process.once("SIGINT", stop);
     let last = "";
     try {
-      const final = await runBackfill({ db, history: hub.history, log }, job.id, (progress) => {
+      const final = await runBackfill({ db, history: hub.history, log, disk: hub.nse.disk }, job.id, (progress) => {
         const line = jobLine(progress);
         if (line !== last) console.log(line);
         last = line;

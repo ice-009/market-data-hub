@@ -1,3 +1,4 @@
+import { shortOfSpace, type DiskFloor } from "../disk.js";
 import { BrokerError } from "../broker/errors.js";
 import type { Db } from "../db.js";
 import type { HistoryService } from "../history/service.js";
@@ -29,6 +30,7 @@ export type JobState = "queued" | "running" | "paused" | "done" | "error" | "can
 export interface BackfillParams {
   tf: BaseTf;
   years: number;
+  intraday?: { days: number; force: boolean };
   /** null: the F&O universe plus DEFAULT_INDICES, resolved when the job runs. */
   symbols: string[] | null;
 }
@@ -163,6 +165,7 @@ export interface BackfillDeps {
   history: HistoryService;
   log: Logger;
   clock?: () => number;
+  disk?: DiskFloor;
 }
 
 /**
@@ -176,7 +179,12 @@ export async function runBackfill(deps: BackfillDeps, id: number, onProgress?: (
   const { tf, years } = job.params;
   const now = clock();
   const symbols = job.params.symbols ?? [...DEFAULT_INDICES, ...getUniverse(deps.db, "fno", now).members.map((member) => member.symbol).filter((symbol) => !DEFAULT_INDICES.includes(symbol))];
-  const want = { from: now - years * 365 * DAY_MS, to: finalBefore(tf, now) };
+  const intraday = job.params.intraday;
+  const anchor = istParts(job.createdAt).day;
+  const want = intraday ? {
+    from: istDayStart(anchor - (intraday.days - 1) * DAY_MS),
+    to: finalBefore(tf, job.createdAt),
+  } : { from: now - years * 365 * DAY_MS, to: finalBefore(tf, now) };
   const todo = symbols.filter((symbol) => !deps.history.isStored(symbol, tf, want));
   let done = symbols.length - todo.length;
   let failed = 0;
@@ -187,15 +195,34 @@ export async function runBackfill(deps: BackfillDeps, id: number, onProgress?: (
   let fatal: string | null = null;
   let consecutive = 0;
   const queue = [...todo];
+  const canContinue = () => {
+      if (pause || fatal || getJob(deps.db, id)?.state === "cancelled") return false;
+      if (intraday && deps.disk) {
+        const shortage = shortOfSpace({ ...deps.disk, minFreeBytes: Math.max(1.5e9, deps.disk.minFreeBytes) });
+        if (shortage) {
+          pause = { reason: "disk", message: shortage.message };
+          return false;
+        }
+      }
+      if (!intraday?.force && isMarketOpen(clock())) {
+        pause = { reason: "market", message: "Paused for market hours (09:15–15:30 IST); resumes after the close." };
+        return false;
+      }
+      return true;
+  };
   const worker = async () => {
     for (let symbol = queue.shift(); symbol; symbol = queue.shift()) {
-      if (pause || fatal || getJob(deps.db, id)?.state === "cancelled") return;
-      if (isMarketOpen(clock())) {
-        pause = { reason: "market", message: "Paused for market hours (09:15–15:30 IST); resumes after the close." };
-        return;
-      }
+      if (!canContinue()) return;
       try {
-        await deps.history.ensure(symbol, tf, want, "background");
+        if (intraday) {
+          for (let to = want.to; to > want.from;) {
+            if (!canContinue()) return;
+            const from = Math.max(want.from, istDayStart(istParts(to - 1).day - 99 * DAY_MS));
+            await deps.history.ensure(symbol, tf, { from, to }, "background");
+            if (!deps.history.isStored(symbol, tf, { from, to })) throw new Error("Incomplete five-minute history.");
+            to = from;
+          }
+        } else await deps.history.ensure(symbol, tf, want, "background");
         done += 1;
         consecutive = 0;
       } catch (error) {

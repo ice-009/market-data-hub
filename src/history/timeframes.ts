@@ -39,7 +39,7 @@ export const MINUTE_WINDOW_DAYS = 30;
 export const BASE: Record<BaseTf, BaseSpec> = {
   "1d": { resolution: "D", barMs: DAY_MS, daily: true, windowDays: 5 * 365 - 3, freshMs: 15 * MINUTE_MS },
   "15m": { resolution: "15", barMs: 15 * MINUTE_MS, daily: false, windowDays: 4 * 90, freshMs: MINUTE_MS },
-  "5m": { resolution: "5", barMs: 5 * MINUTE_MS, daily: false, windowDays: 4 * 90, freshMs: MINUTE_MS },
+  "5m": { resolution: "5", barMs: 5 * MINUTE_MS, daily: false, windowDays: 365, freshMs: MINUTE_MS },
   "1m": { resolution: "1", barMs: MINUTE_MS, daily: false, windowDays: MINUTE_WINDOW_DAYS, freshMs: MINUTE_MS, prune: true },
 };
 
