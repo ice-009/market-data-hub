@@ -5,7 +5,7 @@ import type { QuoteFetcher, Tick } from "../live/types.js";
 import { FYERS_PLANS, type Priority } from "./budget.js";
 import { BrokerError } from "./errors.js";
 import type { FyersAuth } from "./fyersAuth.js";
-import { BudgetExhaustedError, type BrokerGate } from "./gate.js";
+import { BudgetBusyError, BudgetExhaustedError, type AcquireOptions, type BrokerGate } from "./gate.js";
 import { toFyersSymbol } from "./symbols.js";
 
 // Fyers Data API: history (H1) and batched REST quotes (H2; the live socket is
@@ -147,9 +147,16 @@ export class FyersClient implements QuoteFetcher {
    * per plan batch (50 symbols on Standard), each through the gate at
    * `priority`. Symbols the broker doesn't answer for are left out. Throws
    * BrokerError (kind "budget" when the day's budget is spent or calls are
-   * stopped; "rate_limited" after a 429, which also counted a strike).
+   * stopped; "rate_limited" after a 429, which also counted a strike; "busy"
+   * when `options.maxWaitMs` passed without a free slot — nothing was sent).
    */
-  async quotes(symbols: string[], priority: Priority): Promise<Tick[]> {
+  canPoll(symbols: number): boolean {
+    const needed = Math.ceil(symbols / FYERS_PLANS[this.options.fyers.plan].quoteBatch);
+    const room = this.options.gate.headroom("refresh");
+    return !room.blocked && room.minute >= needed && room.day >= needed;
+  }
+
+  async quotes(symbols: string[], priority: Priority, options: AcquireOptions = {}): Promise<Tick[]> {
     const tickerByFyers = new Map<string, string>();
     for (const symbol of symbols) tickerByFyers.set(toFyersSymbol(symbol), symbol);
     const fyersSymbols = [...tickerByFyers.keys()];
@@ -157,7 +164,7 @@ export class FyersClient implements QuoteFetcher {
     const ticks: Tick[] = [];
     for (let start = 0; start < fyersSymbols.length; start += batch) {
       const query = new URLSearchParams({ symbols: fyersSymbols.slice(start, start + batch).join(",") });
-      const { response, body } = await this.get("quotes", query, priority);
+      const { response, body } = await this.get("quotes", query, priority, options);
       const message = typeof body?.message === "string" ? body.message : "";
       if (!response.ok) throw new BrokerError(`Broker quotes failed: HTTP ${response.status}${message ? ` (${message.slice(0, 120)})` : ""}.`, "upstream");
       if (body?.s !== "ok") throw new BrokerError(`Broker quotes error${body?.code !== undefined ? ` ${String(body.code)}` : ""}: ${(message || String(body?.s ?? "no body")).slice(0, 120)}.`, "upstream");
@@ -210,13 +217,14 @@ export class FyersClient implements QuoteFetcher {
    * token (one re-login and retry after a 401), network failures and 429s
    * (a strike, never retried). The caller interprets everything else.
    */
-  private async get(endpoint: "history" | "quotes", query: URLSearchParams, priority: Priority, retried = false): Promise<{ response: Response; body: Record<string, unknown> | null }> {
+  private async get(endpoint: "history" | "quotes", query: URLSearchParams, priority: Priority, options: AcquireOptions = {}, retried = false): Promise<{ response: Response; body: Record<string, unknown> | null }> {
     const token = await this.options.auth.token();
     let release: () => void;
     try {
-      release = await this.options.gate.acquire(priority);
+      release = await this.options.gate.acquire(priority, options);
     } catch (error) {
       if (error instanceof BudgetExhaustedError) throw new BrokerError(error.message, "budget");
+      if (error instanceof BudgetBusyError) throw new BrokerError(error.message, "busy");
       throw error;
     }
     let response: Response;
@@ -240,7 +248,7 @@ export class FyersClient implements QuoteFetcher {
     }
     if (response.status === 401) {
       this.options.auth.invalidate();
-      if (!retried) return this.get(endpoint, query, priority, true);
+      if (!retried) return this.get(endpoint, query, priority, options, true);
       throw new BrokerError("The broker rejected the access token.", "auth");
     }
     return { response, body };

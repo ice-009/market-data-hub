@@ -1642,3 +1642,11 @@ free space and what the backups take.
 Other files in the data directory: `fyers-token.json` (mode 600, the broker access token),
 `owner.lock` (pid of the process that owns the broker/NSE connection) and `fyers-sdk/` (mode 700,
 the broker socket SDK's own log files).
+
+### Flow board data
+
+With the live scope, `GET /v1/quotes?set=fo` returns `{asOf, stale, quotes:[{symbol,t,o,h,l,c,pc,v}]}`. Times are epoch milliseconds, c is last price, pc is previous close and v is cumulative session volume. The call reads stored quotes. The owner updates the F&O universe during exchange sessions when the refresh budget allows. A closed session, missing symbols or quotes older than two minutes marks the snapshot stale.
+
+With the live scope, `POST /v1/live/lease` takes `{owner,symbols,ttlSec}` and returns `{granted,denied,capacity,expiresAt}`. Capacity is the number of socket slots after fixed pins. An owner's list replaces its previous list, keyed by API key and owner. An empty list releases the lease. TTL is 1–3600 seconds. Newer requests have priority, pins always win, and an unavailable live service returns 503. A newly granted symbol gets its current session's minutes repaired through the recovery queue.
+
+With the history scope, `GET /v1/candles?symbol=SBIN&tf=5m&storedOnly=1&from=…&to=…` reads available five-minute candles and merges live minute bars without requesting broker history. The response uses the normal candle shape. Coverage describes stored history, and liveThrough identifies the latest merged minute. For confirmed setups, discard candles whose five-minute interval has yet to close.

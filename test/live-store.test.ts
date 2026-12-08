@@ -503,3 +503,24 @@ describe("merging minutes into candles (pure)", () => {
     expect(same).toEqual([{ t: d("2026-11-16"), o: 80, h: 121, l: 79, c: 120, v: 9_000 }]);
   });
 });
+
+describe("Flow socket leases", () => {
+  it("reserves pins, replaces an owner's request, expires and recovers only additions", async () => {
+    const { SocketLeases } = await import("../src/live/leases.js");
+    const { db, store, clock } = makeStore(mon(10));
+    store.pin(["SBIN"]);
+    const recovered: string[][] = [];
+    const feed = {
+      status: () => ({ mode: "socket" as const, socket: "connected" as const, socketSymbols: 2, polledSymbols: 0, capacity: 2, lastTickAt: clock.now, reconnects: 0 }),
+      subscribe: () => {}, unsubscribe: () => {},
+    };
+    const leases = new SocketLeases(db, store, feed, () => clock.now, symbols => recovered.push(symbols));
+    expect(leases.renew("a", ["SBIN", "INFY", "ITC"], 60).granted).toEqual(["SBIN", "INFY"]);
+    clock.now++;
+    expect(leases.renew("b", ["ITC"], 1).granted).toEqual(["ITC"]);
+    clock.now += 1000;
+    expect([...leases.refresh().allocated]).toEqual(["SBIN", "INFY"]);
+    leases.renew("a", ["INFY"], 10);
+    expect(recovered).toEqual([["INFY"], ["ITC"], ["INFY"]]);
+  });
+});

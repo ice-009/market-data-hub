@@ -400,6 +400,10 @@ const MIGRATIONS: Array<string | undefined> = [
      vals text not null,
      primary key (symbol, period_type, period_end)
    ) without rowid;`,
+  `create table live_leases (
+     owner text not null, symbol text not null, expires_at integer not null,
+     updated_at integer not null, primary key (owner,symbol)
+   );`,
 ];
 
 /** Small JSON values the hub keeps between restarts (e.g. the broker budget). */
