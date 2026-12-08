@@ -30,7 +30,7 @@ export type JobState = "queued" | "running" | "paused" | "done" | "error" | "can
 export interface BackfillParams {
   tf: BaseTf;
   years: number;
-  intraday?: { days: number; force: boolean };
+  intraday?: { days: number; force: boolean; sessionDay?: number };
   /** null: the F&O universe plus DEFAULT_INDICES, resolved when the job runs. */
   symbols: string[] | null;
 }
@@ -180,7 +180,7 @@ export async function runBackfill(deps: BackfillDeps, id: number, onProgress?: (
   const now = clock();
   const symbols = job.params.symbols ?? [...DEFAULT_INDICES, ...getUniverse(deps.db, "fno", now).members.map((member) => member.symbol).filter((symbol) => !DEFAULT_INDICES.includes(symbol))];
   const intraday = job.params.intraday;
-  const anchor = istParts(job.createdAt).day;
+  const anchor = intraday?.sessionDay ?? istParts(job.createdAt).day;
   const want = intraday ? {
     from: istDayStart(anchor - (intraday.days - 1) * DAY_MS),
     to: finalBefore(tf, job.createdAt),
@@ -196,19 +196,19 @@ export async function runBackfill(deps: BackfillDeps, id: number, onProgress?: (
   let consecutive = 0;
   const queue = [...todo];
   const canContinue = () => {
-      if (pause || fatal || getJob(deps.db, id)?.state === "cancelled") return false;
-      if (intraday && deps.disk) {
-        const shortage = shortOfSpace({ ...deps.disk, minFreeBytes: Math.max(1.5e9, deps.disk.minFreeBytes) });
-        if (shortage) {
-          pause = { reason: "disk", message: shortage.message };
-          return false;
-        }
-      }
-      if (!intraday?.force && isMarketOpen(clock())) {
-        pause = { reason: "market", message: "Paused for market hours (09:15–15:30 IST); resumes after the close." };
+    if (pause || fatal || getJob(deps.db, id)?.state === "cancelled") return false;
+    if (intraday && deps.disk) {
+      const shortage = shortOfSpace({ ...deps.disk, minFreeBytes: Math.max(1.5e9, deps.disk.minFreeBytes) });
+      if (shortage) {
+        pause = { reason: "disk", message: shortage.message };
         return false;
       }
-      return true;
+    }
+    if (!intraday?.force && isMarketOpen(clock())) {
+      pause = { reason: "market", message: "Paused for market hours (09:15–15:30 IST); resumes after the close." };
+      return false;
+    }
+    return true;
   };
   const worker = async () => {
     for (let symbol = queue.shift(); symbol; symbol = queue.shift()) {

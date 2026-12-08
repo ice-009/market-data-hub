@@ -59,6 +59,17 @@ describe("backfill jobs", () => {
     expect(broker.calls.filter((s) => s === "SBIN")).toHaveLength(1);
   });
 
+  it("pauses five-minute downloads at the disk floor and resumes in four chunks per year", async () => {
+    const now = ist(2026, 11, 4, 20);
+    const { broker, deps } = setup(now);
+    const job = enqueueBackfill(t.db, { tf: "5m", symbols: ["SBIN"], years: 1, intraday: { days: 365, force: false } }, now);
+    const disk = { dir: ".", minFreeBytes: 0, free: () => 1e9 };
+    expect((await runBackfill({ ...deps, disk }, job.id)).state).toBe("paused");
+    expect(broker.calls).toEqual([]);
+    expect(await runBackfill(deps, job.id)).toMatchObject({ state: "done", done: 1, failed: 0 });
+    expect(broker.calls).toHaveLength(4);
+  });
+
   it("defaults to the F&O universe plus the main indices", async () => {
     const { broker, deps } = setup(ist(2026, 11, 4, 20));
     const done = await runBackfill(deps, enqueueBackfill(t.db, { tf: "1d", years: 1, symbols: null }).id);

@@ -318,7 +318,7 @@ export class Scheduler {
     if (endOfDay === false && isTradingDay(day) && minutes >= sessionHoursOf(day).close + 15 && readKv(db, "flow.topUpDay") !== day) {
       db.transaction(() => {
         const symbols = getUniverse(db, "fno", now).members.map(m => m.symbol);
-        enqueueBackfill(db, { tf: "5m", years: 1 / 365, symbols, intraday: { days: 1, force: false } }, now);
+        enqueueBackfill(db, { tf: "5m", years: 1 / 365, symbols, intraday: { days: 1, force: false, sessionDay: day } }, now);
         writeKv(db, "flow.topUpDay", day, now);
       })();
     }
