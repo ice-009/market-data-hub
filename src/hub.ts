@@ -95,7 +95,7 @@ export function createHub(options: HubOptions): Hub {
   hub.nse = { db, nse: new NseClient({ log, fetch: options.fetch, clock }), log, urls: config.nse, clock, disk: { dir: config.dataDir, minFreeBytes: config.diskMinBytes }, endOfDay: mode === "end_of_day" } satisfies NseContext;
   hub.scheduler = new Scheduler({
     nse: hub.nse,
-    backfill: { db, history: hub.history, log, clock },
+    backfill: { db, history: hub.history, log, clock, disk: hub.nse.disk },
     log,
     ...(config.backupDir ? { backup: { db, dir: config.backupDir, keep: config.backupKeep, minFreeBytes: config.diskMinBytes } } : {}),
     // Company fundamentals from Yahoo (src/fundamentals), only when HUB_FUNDAMENTALS=on.

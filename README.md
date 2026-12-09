@@ -678,3 +678,5 @@ Design details: [docs/plan.md](docs/plan.md).
 [MIT](LICENSE). This project is not affiliated with, endorsed by or connected to NSE, Fyers or
 TradingView. It does not provide investment advice; market data can be delayed, incomplete or wrong
 — verify before you trade.
+
+Use `hub data intraday-backfill --tf 5m --days 365 --set fo` to queue five-minute history for the current F&O stocks. The broker owner downloads up to 100 calendar dates per request at background priority. Stored coverage survives pauses and restarts. The job pauses during a session unless explicitly started with `--force`, and whenever free space falls below 1.5 GB or the configured disk floor. In broker mode the scheduler queues the day's top-up 15 minutes after each session closes. Inspect progress with `hub data status`.
