@@ -234,7 +234,7 @@ export class LiveService {
     const quotes = [...this.store.lastQuotes(symbols).values()].map(q => ({
       symbol: q.symbol, t: q.ts, o: q.open, h: q.high, l: q.low, c: q.ltp, pc: q.prevClose, v: q.volume,
     }));
-    const stale = !isMarketOpen(now) || quotes.length !== symbols.length || quotes.some(q => now - q.t > 120_000);
+    const stale = !isMarketOpen(now) || universeStale(quotes, symbols.length, now);
     return { asOf: quotes.reduce((t, q) => Math.max(t, q.t), 0), stale, quotes };
   }
 
@@ -244,7 +244,7 @@ export class LiveService {
     if (!client || this.polling || !this.running || !isMarketOpen(now)) return;
     const symbols = this.symbols();
     const stored = this.store.lastQuotes(symbols);
-    const need = symbols.filter(s => now - (stored.get(s)?.ts ?? 0) >= 60_000);
+    const need = symbols.filter(s => pollDue(stored.get(s)?.ts, now));
     if (!need.length || !client.canPoll(need.length)) return;
     const batch = FYERS_PLANS[config.fyers.plan].quoteBatch;
     this.polling = (async () => {
@@ -316,4 +316,25 @@ export class LiveService {
       this.sleeps.add(wake);
     });
   }
+}
+
+/**
+ * Polled quotes are stamped when the answer arrives, a fraction of a second after the poll
+ * started, so "at least 60 s old" on a 60 s timer skipped every other minute (quotes refreshed
+ * every ~2 minutes). Anything older than 45 s is due.
+ */
+export const POLL_DUE_MS = 45_000;
+export function pollDue(lastTs: number | undefined, now: number): boolean {
+  return now - (lastTs ?? 0) >= POLL_DUE_MS;
+}
+
+/**
+ * The universe snapshot as a whole is stale when fewer than 90% of the F&O stocks have a quote
+ * from the last 2 minutes. One illiquid or missing stock must not mark all ~210 stale: consumers
+ * judge each quote by its own `t`.
+ */
+export function universeStale(quotes: readonly { t: number }[], universe: number, now: number): boolean {
+  if (!universe) return true;
+  const fresh = quotes.filter(q => now - q.t <= 120_000).length;
+  return fresh < 0.9 * universe;
 }
