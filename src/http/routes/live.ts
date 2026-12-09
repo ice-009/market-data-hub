@@ -71,6 +71,9 @@ export const DEFAULT_LIVE_LIMITS: LiveLimits = {
 };
 
 export interface LiveDeps {
+  universe?: () => { asOf: number; stale: boolean; quotes: {symbol:string; t:number; o:number; h:number; l:number; c:number; pc:number; v:number}[] };
+  lease?: (owner: string, symbols: string[], ttl: number) => import("../../live/leases.js").LeaseGrant | null;
+  pinsChanged?: () => void;
   feed: LiveFeed;
   store: LiveStore;
   /** Batched REST quotes; null when this process has no broker (not configured / not the owner). */
@@ -274,6 +277,11 @@ export function liveRoutes(app: Hono<HubEnv>, deps: LiveDeps): LiveRoutes {
   const { limits, clock, fanout } = state;
 
   app.get("/v1/quotes", requireScope("live"), async (c) => {
+    const set = c.req.query("set");
+    if (set !== undefined) {
+      if (set !== "fo" || c.req.query("symbols") !== undefined) return c.json(errorBody("Use set=fo alone.", "bad_request"), 400);
+      return c.json(deps.universe?.() ?? { asOf: 0, stale: true, quotes: [] });
+    }
     const parsed = parseSymbolList(c.req.query("symbols"), limits.maxQuoteSymbols);
     if (!parsed.ok) return c.json(errorBody(parsed.error, parsed.code), 400);
     const symbols = parsed.value;
@@ -361,6 +369,18 @@ export function liveRoutes(app: Hono<HubEnv>, deps: LiveDeps): LiveRoutes {
     });
   });
 
+  app.post("/v1/live/lease", requireScope("live"), async c => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body.owner !== "string" || !/^[a-zA-Z0-9_.-]{1,64}$/.test(body.owner) ||
+        !Number.isInteger(body.ttlSec) || body.ttlSec < 1 || body.ttlSec > 3600 || !Array.isArray(body.symbols) || body.symbols.some((s: unknown) => typeof s !== "string")) {
+      return c.json(errorBody("Supply owner, symbols and ttlSec from 1 through 3600.", "bad_request"), 400);
+    }
+    const parsed = body.symbols.length ? parseSymbolList(body.symbols, 500) : { ok: true as const, value: [] };
+    if (!parsed.ok) return c.json(errorBody(parsed.error, parsed.code), 400);
+    const result = deps.lease?.(c.get("apiKey").id + ":" + body.owner, parsed.value, body.ttlSec);
+    return result ? c.json(result) : c.json(errorBody("Live feed unavailable.", "unavailable"), 503);
+  });
+
   const pinRoute = (action: "pin" | "unpin") => async (c: Context<HubEnv>) => {
     let body: unknown;
     try {
@@ -381,6 +401,7 @@ export function liveRoutes(app: Hono<HubEnv>, deps: LiveDeps): LiveRoutes {
       if (added.length) {
         deps.store.pin(added);
         deps.feed.subscribe("persistent", added);
+        deps.pinsChanged?.();
         deps.onPinned?.(added);
       }
       return c.json({ persistentSymbols: deps.store.persistentSymbols(), added });
@@ -389,7 +410,10 @@ export function liveRoutes(app: Hono<HubEnv>, deps: LiveDeps): LiveRoutes {
     const candidates = parsed.value.filter((symbol) => current.includes(symbol));
     const kept = candidates.length ? deps.store.unpin(candidates) : [];
     const removed = candidates.filter((symbol) => !kept.includes(symbol));
-    if (removed.length) deps.feed.unsubscribe("persistent", removed);
+    if (removed.length) {
+      deps.feed.unsubscribe("persistent", removed);
+      deps.pinsChanged?.();
+    }
     return c.json({ persistentSymbols: deps.store.persistentSymbols(), removed, kept });
   };
   app.post("/v1/live/pin", requireScope("admin"), pinRoute("pin"));

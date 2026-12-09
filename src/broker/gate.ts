@@ -23,6 +23,23 @@ export class BudgetExhaustedError extends Error {
   }
 }
 
+/** A slot didn't free up within the caller's `maxWaitMs`: nothing was sent and nothing counted. */
+export class BudgetBusyError extends Error {
+  constructor(readonly waitMs: number) {
+    super(`No broker slot free within the wait allowed (next in about ${Math.ceil(waitMs / 1000)} s).`);
+    this.name = "BudgetBusyError";
+  }
+}
+
+export interface AcquireOptions {
+  /**
+   * Give up (BudgetBusyError) rather than wait longer than this in total for a
+   * slot; a wait that would plainly overrun it fails at once. Default: wait as
+   * long as it takes.
+   */
+  maxWaitMs?: number;
+}
+
 interface Saved extends BudgetState {
   recentDone?: number[];
 }
@@ -58,7 +75,8 @@ export class BrokerGate {
    * when the response (or an error) arrives. Throws BudgetExhaustedError when the
    * day's share is spent or broker calls are stopped for the day.
    */
-  async acquire(priority: Priority): Promise<() => void> {
+  async acquire(priority: Priority, options: AcquireOptions = {}): Promise<() => void> {
+    const deadline = options.maxWaitMs === undefined ? Infinity : this.clock() + options.maxWaitMs;
     this.waiting[priority] += 1;
     try {
       for (;;) {
@@ -74,7 +92,9 @@ export class BrokerGate {
           };
         }
         if (!decision.ok && "denied" in decision) throw new BudgetExhaustedError(decision.denied);
-        await sleep(decision.ok ? 25 : Math.max(20, Math.min(decision.waitMs, 5_000)));
+        const waitMs = decision.ok ? 25 : decision.waitMs;
+        if (now + waitMs > deadline) throw new BudgetBusyError(waitMs);
+        await sleep(Math.max(20, Math.min(waitMs, 5_000, deadline - now)));
       }
     } finally {
       this.waiting[priority] -= 1;
@@ -85,6 +105,11 @@ export class BrokerGate {
   rateLimited() {
     this.budget.rateLimited(this.clock());
     this.flush();
+  }
+
+  /** What `priority` could send now without waiting (RateBudget.headroom). */
+  headroom(priority: Priority) {
+    return this.budget.headroom(priority, this.clock());
   }
 
   /** Calls `priority` may still make today. */

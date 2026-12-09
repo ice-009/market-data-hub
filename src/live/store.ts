@@ -178,7 +178,7 @@ export class SqliteLiveStore implements LiveStore {
     return { ...this.previous };
   }
 
-  record(ticks: Tick[]): void {
+  record(ticks: Tick[], quoteOnly = false): void {
     for (const tick of ticks) {
       if (!tick || typeof tick.symbol !== "string" || !tick.symbol || !Number.isFinite(tick.ltp) || tick.source === "store") continue;
       const known = this.quotes.get(tick.symbol);
@@ -186,6 +186,7 @@ export class SqliteLiveStore implements LiveStore {
         this.quotes.set(tick.symbol, tick);
         this.dirtyQuotes.add(tick.symbol);
       }
+      if (quoteOnly) continue;
       if (Number.isFinite(tick.ts)) this.lastTickAt = Math.max(this.lastTickAt ?? tick.ts, tick.ts);
       const acc = foldTick(this.agg(tick.symbol), tick);
       if (acc) this.dirtyBars.add(acc);

@@ -174,6 +174,13 @@ export function candleRoutes(app: Hono<HubEnv>, hub: Hub) {
       return c.json({ symbol, tf, adjust, from: range.from, to: range.to, complete: raw.complete, coverage: raw.coverage, liveThrough: live.through, sources: raw.sources, candles: live.candles });
     }
 
+    const storedOnly = c.req.query("storedOnly");
+    if (storedOnly !== undefined) {
+      if (storedOnly !== "1" || tf !== "5m") return c.json(errorBody("storedOnly=1 requires tf=5m.", "bad_request"), 400);
+      const stored = hub.history.stored(symbol, tf, range.from, range.to);
+      const live = withLiveMinutes(hub, symbol, tf, range, stored.candles, stored.base);
+      return c.json({ symbol, tf, adjust, from: range.from, to: range.to, complete: stored.complete, coverage: stored.coverage, liveThrough: live.through, candles: live.candles });
+    }
     // End-of-day mode: no intraday bars exist to serve or fetch (no Retry-After: asking again won't help).
     // NSE-file-only indices and baskets have no intraday bars with a broker either: they answer 404 below.
     if (hub.mode === "end_of_day" && !BASE_DAILY.has(tf) && !isNseOnly(symbol)) return c.json({ ...errorBody(EOD_INTRADAY_MESSAGE, "not_configured"), mode: "end_of_day" }, 503);

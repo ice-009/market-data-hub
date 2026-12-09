@@ -280,7 +280,8 @@ export class FyersLiveFeed implements LiveFeed {
   /** Recompute which symbols the socket carries and push the change upstream. */
   private reassign() {
     const now = this.clock();
-    const next = new Set(socketShare([...this.wanted.keys()], this.options.plan.socketSymbols, this.options.socket !== null));
+    const priority = new Set([...(this.owners.get("persistent") ?? []), ...(this.owners.get("lease") ?? []), ...this.wanted.keys()]);
+    const next = new Set(socketShare([...priority], this.options.plan.socketSymbols, this.options.socket !== null));
     for (const symbol of next) if (!this.onSocket.has(symbol)) this.heard.set(symbol, now);
     this.onSocket = next;
     if (!this.running) return;

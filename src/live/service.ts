@@ -1,3 +1,6 @@
+import { SocketLeases } from "./leases.js";
+import { getUniverse } from "../reference/universe.js";
+import { isMarketOpen } from "../calendar/calendar.js";
 import path from "node:path";
 import { FYERS_PLANS } from "../broker/budget.js";
 import { BrokerError } from "../broker/errors.js";
@@ -132,6 +135,8 @@ export class LiveService {
   readonly recovery: LiveRecovery | null;
   /** Shared by the routes and /v1/status (the routes key their state on this object). */
   readonly deps: LiveDeps;
+  private leases: SocketLeases;
+  private polling: Promise<void> | null = null;
   private readonly routes = new Set<LiveRoutes>();
   private readonly timers: ReturnType<typeof setInterval>[] = [];
   private readonly sleeps = new Set<() => void>();
@@ -171,7 +176,13 @@ export class LiveService {
     const quotes: QuoteFetcher | null = inner && client
       ? { quotes: (symbols, priority) => (this.state === "running" ? client.quotes(symbols, priority) : Promise.reject(new BrokerError("Another hub process owns the broker connection.", "not_owner"))) }
       : null;
+    this.leases = new SocketLeases(db, this.store, this.feed, clock, symbols => {
+      if (this.running && isMarketOpen(clock())) void recovery?.recoverSymbols(symbols);
+    });
     this.deps = {
+      universe: () => this.snapshot(),
+      lease: (owner, symbols, ttl) => this.running ? this.leases.renew(owner, symbols, ttl) : null,
+      pinsChanged: () => { if (this.running) this.leases.refresh(); },
       feed: this.feed,
       store: this.store,
       quotes,
@@ -205,8 +216,43 @@ export class LiveService {
       if (!status.running && status.pending > 0) void recovery.resume();
     });
     this.feed.start();
+    this.leases.refresh();
+    this.every(1_000, () => this.leases.refresh());
+    this.every(60_000, () => this.pollUniverse());
+    this.pollUniverse();
     log.info("live feed started", { persistent: persistent.length, previousTickAt: store.previousRun().lastTickAt });
     void recovery.recoverOnStart(persistent);
+  }
+
+  private symbols() {
+    return getUniverse(this.options.db, "fno", this.options.clock()).members.map(m => m.symbol);
+  }
+
+  private snapshot() {
+    const now = this.options.clock();
+    const symbols = this.symbols();
+    const quotes = [...this.store.lastQuotes(symbols).values()].map(q => ({
+      symbol: q.symbol, t: q.ts, o: q.open, h: q.high, l: q.low, c: q.ltp, pc: q.prevClose, v: q.volume,
+    }));
+    const stale = !isMarketOpen(now) || quotes.length !== symbols.length || quotes.some(q => now - q.t > 120_000);
+    return { asOf: quotes.reduce((t, q) => Math.max(t, q.t), 0), stale, quotes };
+  }
+
+  private pollUniverse() {
+    const { client, clock, log, config } = this.options;
+    const now = clock();
+    if (!client || this.polling || !this.running || !isMarketOpen(now)) return;
+    const symbols = this.symbols();
+    const stored = this.store.lastQuotes(symbols);
+    const need = symbols.filter(s => now - (stored.get(s)?.ts ?? 0) >= 60_000);
+    if (!need.length || !client.canPoll(need.length)) return;
+    const batch = FYERS_PLANS[config.fyers.plan].quoteBatch;
+    this.polling = (async () => {
+      for (let i = 0; i < need.length && this.running && isMarketOpen(clock()); i += batch) {
+        const ticks = await client.quotes(need.slice(i, i + batch), "refresh", { maxWaitMs: 1500 });
+        if (this.running) this.store.record(ticks, true);
+      }
+    })().catch(error => log.warn("F&O minute poll skipped", { error })).finally(() => { this.polling = null; });
   }
 
   /** Mount-time registration by the HTTP app, so stop() can end its streams first. */

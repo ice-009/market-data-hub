@@ -75,6 +75,16 @@ export interface BudgetState {
   cooldownUntil: number;
 }
 
+/** What a priority could still send right now without waiting (see RateBudget.headroom). */
+export interface Headroom {
+  /** Calls that fit in the priority's share of the rolling minute. */
+  minute: number;
+  /** Calls the priority may still make today. */
+  day: number;
+  /** Nothing may be sent: after a 429 (cooldown) or for the rest of the day (strikes). */
+  blocked: "cooldown" | "strikes" | null;
+}
+
 export type Decision = { ok: true } | { ok: false; waitMs: number; reason: "second" | "minute" | "cooldown" } | { ok: false; denied: "day" | "strikes" };
 
 /** A sent call; `done` is set when its response arrives. */
@@ -148,6 +158,23 @@ export class RateBudget {
   /** Calls per minute `priority` may make. */
   minuteShare(priority: Priority): number {
     return Math.max(1, Math.floor(this.minuteCap * PRIORITY_SHARE[priority].minute));
+  }
+
+  /**
+   * How many calls `priority` could send now without waiting for the minute
+   * window or exceeding its day share — for callers that would rather skip
+   * their turn than queue (the universe quote poller). The per-second cap is
+   * not counted: a short burst waits under a second for it.
+   */
+  headroom(priority: Priority, now: number): Headroom {
+    this.rollDay(now);
+    this.prune(now);
+    const blocked = this.state.strikes >= MAX_STRIKES_PER_DAY ? "strikes" : now < this.state.cooldownUntil ? "cooldown" : null;
+    return {
+      minute: Math.max(0, this.minuteShare(priority) - this.occupying(60_000, now).length),
+      day: this.remainingToday(priority, now),
+      blocked,
+    };
   }
 
   /** May one call of `priority` go now? Otherwise how long to wait, or denied for the day. */
