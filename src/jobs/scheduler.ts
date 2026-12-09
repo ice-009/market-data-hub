@@ -13,7 +13,9 @@ import { logFindings, runQuality, type QualityHooks } from "../quality/run.js";
 import { isMarketOpen, isTradingDay, nextTradingDay } from "../calendar/calendar.js";
 import { forgetUnlistedHolidays, syncCalendar } from "../calendar/store.js";
 import { DAY_MS, MINUTE_MS, isoDay, istDayStart, istParts } from "../time.js";
-import { nextRunnableJob, recoverJobs, runBackfill, type BackfillDeps } from "./backfill.js";
+import { getUniverse } from "../reference/universe.js";
+import { sessionHoursOf } from "../calendar/calendar.js";
+import { enqueueBackfill, nextRunnableJob, recoverJobs, runBackfill, type BackfillDeps } from "./backfill.js";
 import { runNseHistory } from "./nseHistory.js";
 
 // Background work inside the server process (the owner of NSE and broker
@@ -310,6 +312,16 @@ export class Scheduler {
 
   private async jobRound() {
     if (this.jobBusy || this.stopping) return;
+    const { db, clock, endOfDay } = this.deps.nse;
+    const now = clock();
+    const { day, minutes } = istParts(now);
+    if (endOfDay === false && isTradingDay(day) && minutes >= sessionHoursOf(day).close + 15 && readKv(db, "flow.topUpDay") !== day) {
+      db.transaction(() => {
+        const symbols = getUniverse(db, "fno", now).members.map(m => m.symbol);
+        enqueueBackfill(db, { tf: "5m", years: 1 / 365, symbols, intraday: { days: 1, force: false, sessionDay: day } }, now);
+        writeKv(db, "flow.topUpDay", day, now);
+      })();
+    }
     const job = nextRunnableJob(this.deps.backfill.db, this.deps.nse.clock());
     if (!job) return;
     this.jobBusy = true;
