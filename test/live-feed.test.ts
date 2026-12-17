@@ -450,6 +450,30 @@ describe("live feed", () => {
     await feed.stop();
   });
 
+  it("says what a silent socket did before it was restarted, and when the process was busy", async () => {
+    const lines: string[] = [];
+    const log = createLogger({ level: "warn", secrets: [], write: (line) => lines.push(line) });
+    const { feed, sockets } = harness({ log });
+    feed.subscribe("persistent", ["SBIN", "INFY"]);
+    feed.start();
+    await advance(0);
+    sockets[0].tick("SBIN");
+    sockets[0].tick("INFY");
+    feed.subscribe("lease", ["TCS"]);
+    await advance(10_000);
+    sockets[0].tick("SBIN");
+    await advance(66_000); // silent: restarted
+    const down = lines.map((line) => JSON.parse(line) as Record<string, unknown>).find((entry) => entry.msg === "live socket down; reconnecting");
+    expect(down).toMatchObject({ reason: expect.stringMatching(/^no ticks for 6\d s$/), ticksSinceConnect: 3, connectedForS: 70, lastSubscribeChangeS: 70 });
+    expect(lines.some((line) => line.includes("ran late"))).toBe(false);
+
+    // The process blocked for 20 s: the watchdog notices it ran late.
+    vi.setSystemTime(Date.now() + 20_000);
+    await advance(5_000);
+    expect(lines.map((line) => JSON.parse(line) as { msg: string; lateMs?: number }).find((entry) => entry.msg.includes("ran late"))?.lateMs).toBeGreaterThanOrEqual(15_000);
+    await feed.stop();
+  });
+
   it("polls a single silent symbol after 3 minutes and stops once its ticks resume", async () => {
     const { feed, sockets, polls } = harness();
     feed.subscribe("a", ["SBIN", "INFY"]);

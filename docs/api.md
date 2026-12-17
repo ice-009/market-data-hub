@@ -1189,8 +1189,10 @@ curl -fsS -H "Authorization: Bearer mdh_…" "https://data.example.com/v1/status
 the feed — false while another process owns the broker connection), `feed` (the stream's `status`
 object plus `pollingStopped: "budget" | null`), `persistentSymbols` and `persistent` (with origin
 `config` or `pin` and when added), `streams`, `quotesCached`, `recovery` (`{ running, pending,
-last }`: the latest gap repair — reason `start` / `gap` / `symbols` / `resume`, calls, bars,
-skipped, failed, pending, error) and `store` (buffered writes, `lastTickAt`, and `previousRun`:
+last, deferredToday }`: the latest gap repair — reason `start` / `gap` / `symbols` / `resume` /
+`settle`, calls, bars, skipped, failed, pending, deferred, error; `deferredToday` counts repairs
+skipped in market hours because the symbol was fetched less than 30 minutes earlier — those
+minutes are made exact by the after-close `settle` run) and `store` (buffered writes, `lastTickAt`, and `previousRun`:
 the last tick and heartbeat the previous run left, which is where restart recovery starts).
 
 ```json
@@ -1647,6 +1649,6 @@ the broker socket SDK's own log files).
 
 With the live scope, `GET /v1/quotes?set=fo` returns `{asOf, stale, quotes:[{symbol,t,o,h,l,c,pc,v}]}`. Times are epoch milliseconds, c is last price, pc is previous close and v is cumulative session volume. The call reads stored quotes. The owner updates the F&O universe during exchange sessions when the refresh budget allows. A closed session, missing symbols or quotes older than two minutes marks the snapshot stale.
 
-With the live scope, `POST /v1/live/lease` takes `{owner,symbols,ttlSec}` and returns `{granted,denied,capacity,expiresAt}`. Capacity is the number of socket slots after fixed pins. An owner's list replaces its previous list, keyed by API key and owner. An empty list releases the lease. TTL is 1–3600 seconds. Newer requests have priority, pins always win, and an unavailable live service returns 503. A newly granted symbol gets its current session's minutes repaired through the recovery queue.
+With the live scope, `POST /v1/live/lease` takes `{owner,symbols,ttlSec}` and returns `{granted,denied,capacity,expiresAt}`. Capacity is the number of socket slots after fixed pins. An owner's list replaces its previous list, keyed by API key and owner. An empty list releases the lease. TTL is 1–3600 seconds. Newer requests have priority, pins always win, and an unavailable live service returns 503. A newly granted symbol gets its current session's minutes repaired through the recovery queue, at most once every 30 minutes per symbol in market hours (a symbol that rotates in and out keeps its live minutes until the after-close settle makes the whole session exact).
 
 With the history scope, `GET /v1/candles?symbol=SBIN&tf=5m&storedOnly=1&from=…&to=…` reads available five-minute candles and merges live minute bars without requesting broker history. The response uses the normal candle shape. Coverage describes stored history, and liveThrough identifies the latest merged minute. For confirmed setups, discard candles whose five-minute interval has yet to close.

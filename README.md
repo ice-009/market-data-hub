@@ -529,7 +529,12 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - **Live prices:** the socket opens at 09:15 IST and closes after 15:30 on weekdays. In
   `/v1/status`, `live.feed.mode` is `socket` when all is well, `polling`/`mixed` when the socket is
   down or over capacity, `idle` outside market hours, and `down` when this process isn't running the
-  feed. `live.recovery.last` is the latest gap repair (calls, bars, any error).
+  feed. `live.recovery.last` is the latest gap repair (calls, bars, any error). In market hours a
+  symbol is repaired from the broker at most once every 30 minutes (each repair costs a whole day's
+  call); after the close one `settle` run makes every symbol's session exact, when the budget
+  allows (at the latest after midnight). A `live socket down` warning says how long the socket was
+  connected and how many ticks it delivered, and `live watchdog ran late` means the process was
+  blocked (ticks queue up and the socket only looks silent).
 - **Restarting is safe at any time,** market hours included: see
   [Live prices and restarts](#live-prices-and-restarts). Restarting during the session costs one
   broker call per persistent symbol to repair the gap.

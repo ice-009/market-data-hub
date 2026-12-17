@@ -225,6 +225,12 @@ export class SqliteLiveStore implements LiveStore {
     })();
   }
 
+  /** Symbols with minutes in [from, to) that aren't broker bars yet (built from ticks or polled quotes). */
+  unsettledSymbols(from: number, to: number): string[] {
+    const rows = this.db.prepare("select distinct symbol from live_bars_1m where t >= ? and t < ? and source != 'broker' order by symbol").all(from, to) as { symbol: string }[];
+    return rows.map((row) => row.symbol);
+  }
+
   /** Broker-sourced minutes stored for a symbol in [from, to). */
   brokerMinutes(symbol: string, from: number, to: number): number {
     const row = this.db.prepare("select count(*) as n from live_bars_1m where symbol = ? and t >= ? and t < ? and source = 'broker'").get(symbol, from, to) as { n: number };
