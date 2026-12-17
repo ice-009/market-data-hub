@@ -3,7 +3,7 @@ import { BrokerError } from "../broker/errors.js";
 import type { HistoryResult, Resolution } from "../broker/fyers.js";
 import { readKv, writeKv, type Db } from "../db.js";
 import type { Logger } from "../log.js";
-import { isTradingDay, latestSessionDay as calendarLatestSessionDay, tradingDayOnOrBefore } from "../calendar/calendar.js";
+import { isMarketOpen, isTradingDay, latestSessionDay as calendarLatestSessionDay, tradingDayOnOrBefore } from "../calendar/calendar.js";
 import { DAY_MS, MINUTE_MS, istDayKey, sleep as realSleep } from "../time.js";
 import { minuteOf, sessionOf } from "./aggregate.js";
 import type { PreviousRun, SqliteLiveStore } from "./store.js";
@@ -36,6 +36,17 @@ import type { MinuteBar, MinuteHistoryFetcher } from "./types.js";
 // The minute the gap ends in is still forming when it's planned, so a task is
 // fetched only once its last minute has closed (plus `settleMs` for the broker
 // to finish it) — the first fetch after a start waits up to ~a minute.
+//
+// Budget during market hours. Every call costs a whole day, so a symbol that
+// keeps coming back (Flow's board rotating names in and out of its lease, or a
+// socket that reconnects every few minutes) would cost a call each time — on
+// 16 Dec 2026 that was ~830 calls, enough to starve the day's background share
+// by 14:45. So while the market is open, a "symbols" or "gap" repair for a
+// symbol fetched less than `cooldownMs` ago is skipped: its minutes are
+// already covered by live ticks or polled quotes, just less exact. After the
+// close, settle() queues one call per symbol whose session still has non-broker
+// minutes, which makes the whole day exact (it runs when the budget allows —
+// at the latest after midnight, when the day's budget resets).
 
 export const RECOVERY_KEY = "live.recovery";
 
@@ -49,7 +60,7 @@ export interface RecoveryTask {
 }
 
 export interface RecoveryReport {
-  reason: "start" | "gap" | "symbols" | "resume";
+  reason: "start" | "gap" | "symbols" | "resume" | "settle";
   startedAt: number;
   finishedAt: number | null;
   /** Tasks known when the run began (including ones left by an earlier run). */
@@ -62,12 +73,16 @@ export interface RecoveryReport {
   failed: number;
   /** Tasks still to do when the run ended (non-zero after an error). */
   pending: number;
+  /** Repairs skipped because the symbol was fetched within the cooldown (market hours only). */
+  deferred?: number;
   error?: string;
 }
 
 interface Saved {
   pending: RecoveryTask[];
   last: RecoveryReport | null;
+  /** IST day keys of sessions already settled (the newest few). */
+  settled?: number[];
 }
 
 // ── Planning (pure) ─────────────────────────────────────────────────────────
@@ -186,6 +201,26 @@ export interface RecoveryOptions {
   settleMs?: number;
   /** How many recent sessions may be repaired. */
   sessions?: number;
+  /** In market hours, a symbol fetched less than this long ago isn't fetched again for a gap or a re-follow (ms). */
+  cooldownMs?: number;
+  /** Market-hours test (default: the exchange calendar). */
+  marketOpen?: (time: number) => boolean;
+}
+
+/** Default cooldown between two market-hours repairs of one symbol. */
+export const RECOVERY_COOLDOWN_MS = 30 * MINUTE_MS;
+
+/**
+ * Split tasks into those to fetch now and those skipped because their symbol
+ * was fetched within the cooldown. Pure.
+ */
+export function applyCooldown(tasks: RecoveryTask[], lastFetchedAt: ReadonlyMap<string, number>, now: number, cooldownMs: number): { now: RecoveryTask[]; deferred: RecoveryTask[] } {
+  const out = { now: [] as RecoveryTask[], deferred: [] as RecoveryTask[] };
+  for (const task of tasks) {
+    const last = lastFetchedAt.get(task.symbol);
+    (last !== undefined && now - last < cooldownMs ? out.deferred : out.now).push(task);
+  }
+  return out;
 }
 
 /** Long tasks (an hour or more) that come back empty before a day counts as a holiday. */
@@ -197,9 +232,13 @@ export class LiveRecovery {
   private readonly minIntervalMs: number;
   private readonly settleMs: number;
   private readonly sessions: number;
+  private readonly cooldownMs: number;
+  private readonly marketOpen: (time: number) => boolean;
   private running: Promise<RecoveryReport> | null = null;
   private lastCallAt = -Infinity;
   private stopped = false;
+  /** When each symbol was last fetched from the broker (this process). */
+  private readonly lastFetchedAt = new Map<string, number>();
 
   constructor(private readonly options: RecoveryOptions) {
     this.clock = options.clock ?? Date.now;
@@ -207,6 +246,8 @@ export class LiveRecovery {
     this.minIntervalMs = options.minIntervalMs ?? 4_000;
     this.settleMs = options.settleMs ?? 5_000;
     this.sessions = options.sessions ?? 2;
+    this.cooldownMs = options.cooldownMs ?? RECOVERY_COOLDOWN_MS;
+    this.marketOpen = options.marketOpen ?? isMarketOpen;
   }
 
   /**
@@ -240,14 +281,34 @@ export class LiveRecovery {
   recoverGap(gap: { from: number; to: number }): Promise<RecoveryReport> {
     const now = this.clock();
     const tasks = planRecovery({ symbols: this.options.symbols(), now, sessions: this.sessions, from: () => gap.from, to: Math.min(minuteOf(gap.to) + MINUTE_MS, minuteOf(now) + MINUTE_MS), repaired: this.repaired });
-    return this.enqueue(tasks, "gap");
+    return this.enqueueCooled(tasks, "gap");
   }
 
   /** Newly followed symbols (e.g. just pinned): fetch their latest session so far. */
   recoverSymbols(symbols: string[]): Promise<RecoveryReport> {
     const now = this.clock();
     const tasks = planRecovery({ symbols, now, sessions: 1, from: () => null, repaired: this.repaired });
-    return this.enqueue(tasks, "symbols");
+    return this.enqueueCooled(tasks, "symbols");
+  }
+
+  /**
+   * After the close: make the latest session exact. One task per symbol that
+   * still has non-broker minutes in it. Once per session (remembered in kv);
+   * a no-op while the market is open. Returns null when there was nothing to do.
+   */
+  settle(): Promise<RecoveryReport> | null {
+    const now = this.clock();
+    if (this.stopped || this.marketOpen(now)) return null;
+    const day = latestSessionDay(now);
+    const session = sessionOf(day);
+    if (now < session.to) return null; // a session that hasn't ended (e.g. before the open)
+    const saved = this.load();
+    if (saved.settled?.includes(day)) return null;
+    const tasks = this.options.store.unsettledSymbols(session.from, session.to).map((symbol) => ({ symbol, day, from: session.from, to: session.to }));
+    this.save({ ...saved, settled: [day, ...(saved.settled ?? [])].slice(0, 10) });
+    if (!tasks.length) return null;
+    this.options.log?.info("live recovery: settling the session with broker minutes", { day: new Date(day).toISOString().slice(0, 10), symbols: tasks.length });
+    return this.enqueue(tasks, "settle");
   }
 
   /** Carry on with work left by an earlier run (after a budget or rate-limit stop). */
@@ -269,17 +330,36 @@ export class LiveRecovery {
   }
 
   /** For /v1/status. */
-  status(): { running: boolean; pending: number; last: RecoveryReport | null } {
+  status(): { running: boolean; pending: number; last: RecoveryReport | null; deferredToday: number } {
     const saved = this.load();
-    return { running: this.running !== null, pending: saved.pending.length, last: saved.last };
+    return { running: this.running !== null, pending: saved.pending.length, last: saved.last, deferredToday: this.deferredDay === istDayKey(this.clock()) ? this.deferredCount : 0 };
+  }
+
+  private deferredDay: number | null = null;
+  private deferredCount = 0;
+
+  /** Market hours: skip symbols fetched within the cooldown (their minutes are settled after the close). */
+  private enqueueCooled(tasks: RecoveryTask[], reason: RecoveryReport["reason"]): Promise<RecoveryReport> {
+    const now = this.clock();
+    if (!this.marketOpen(now)) return this.enqueue(tasks, reason);
+    const split = applyCooldown(tasks, this.lastFetchedAt, now, this.cooldownMs);
+    if (split.deferred.length) {
+      const day = istDayKey(now);
+      if (this.deferredDay !== day) {
+        this.deferredDay = day;
+        this.deferredCount = 0;
+      }
+      this.deferredCount += split.deferred.length;
+    }
+    return this.enqueue(split.now, reason, split.deferred.length);
   }
 
   private readonly repaired = (symbol: string, from: number, to: number) => this.options.store.brokerMinutes(symbol, from, to) >= (to - from) / MINUTE_MS;
 
-  private enqueue(tasks: RecoveryTask[], reason: RecoveryReport["reason"]): Promise<RecoveryReport> {
-    if (this.stopped) {
+  private enqueue(tasks: RecoveryTask[], reason: RecoveryReport["reason"], deferred = 0): Promise<RecoveryReport> {
+    if (this.stopped || (!tasks.length && deferred && !this.running && !this.load().pending.length)) {
       const now = this.clock();
-      return Promise.resolve({ reason, startedAt: now, finishedAt: now, planned: 0, calls: 0, bars: 0, skipped: 0, failed: 0, pending: 0 });
+      return Promise.resolve({ reason, startedAt: now, finishedAt: now, planned: 0, calls: 0, bars: 0, skipped: 0, failed: 0, pending: 0, deferred });
     }
     const saved = this.load();
     this.save({ ...saved, pending: mergeTasks(saved.pending, tasks) });
@@ -317,6 +397,7 @@ export class LiveRecovery {
       let bars: MinuteBar[];
       try {
         this.lastCallAt = this.clock();
+        this.lastFetchedAt.set(task.symbol, this.lastCallAt);
         report.calls += 1;
         bars = await this.options.fetch(task.symbol, task.from, task.to);
       } catch (error) {

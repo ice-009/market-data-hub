@@ -62,6 +62,9 @@ export const FEED_TUNING = {
 
 export type FeedTuning = typeof FEED_TUNING;
 
+/** A watchdog this much later than its interval is logged (the event loop was blocked). */
+export const FEED_STALL_WARN_MS = 2_000;
+
 export interface FeedTimers {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -161,6 +164,11 @@ export class FyersLiveFeed implements LiveFeed {
   private degradedSince: number | null = null;
   private failures = 0;
   private reconnects = 0;
+  /** Diagnostics for silent sockets: when the current socket connected, and ticks since. */
+  private connectedAt: number | null = null;
+  private ticksSinceConnect = 0;
+  private lastSubscribeChangeAt: number | null = null;
+  private lastWatchdogAt: number | null = null;
   private lastTickAt: number | null = null;
   private pollStoppedDay: number | null = null;
   private polling: Promise<void> | null = null;
@@ -298,6 +306,7 @@ export class FyersLiveFeed implements LiveFeed {
     // Unsubscribe first: Fyers refuses a connection that goes over the plan's symbol count.
     if (remove.length) socket.unsubscribe(remove);
     if (add.length) socket.subscribe(add);
+    if (remove.length || add.length) this.lastSubscribeChangeAt = this.clock();
   }
 
   /** Open the socket if it should be open and isn't (or isn't already being opened or retried). */
@@ -350,6 +359,8 @@ export class FyersLiveFeed implements LiveFeed {
     for (const symbol of this.onSocket) this.heard.set(symbol, Math.max(this.heard.get(symbol) ?? 0, now));
     const gapFrom = this.lastHeardAt;
     this.lastHeardAt = now;
+    this.connectedAt = now;
+    this.ticksSinceConnect = 0;
     this.log.info("live socket connected", { symbols: this.onSocket.size, reconnects: this.reconnects });
     if (this.everConnected && gapFrom > 0 && gapFrom < now) this.emitReconnect({ from: gapFrom, to: now });
     this.everConnected = true;
@@ -360,6 +371,7 @@ export class FyersLiveFeed implements LiveFeed {
     const now = this.clock();
     this.lastHeardAt = now;
     this.heard.set(tick.symbol, now);
+    this.ticksSinceConnect += 1;
     this.failures = 0;
     this.emit(tick);
   }
@@ -373,11 +385,16 @@ export class FyersLiveFeed implements LiveFeed {
   /** The socket failed: drop it and retry after a backoff. */
   private fail(reason: string) {
     if (!this.running) return;
+    const now = this.clock();
+    // What the socket did before it failed: helps tell an upstream stall (ticks, then silence) from a dead subscription (no ticks at all).
+    const seconds = (time: number | null) => (time === null ? null : Math.round((now - time) / 1000));
+    const diagnostics = this.connectedAt === null ? {} : { connectedForS: seconds(this.connectedAt), ticksSinceConnect: this.ticksSinceConnect, lastSubscribeChangeS: seconds(this.lastSubscribeChangeAt) };
+    this.connectedAt = null;
     this.dropSocket();
-    this.degradedSince ??= this.clock();
+    this.degradedSince ??= now;
     this.failures += 1;
     const delay = backoffMs(this.failures, this.tuning.backoffBaseMs, this.tuning.backoffMaxMs);
-    this.log.warn("live socket down; reconnecting", { reason, inMs: delay, failures: this.failures });
+    this.log.warn("live socket down; reconnecting", { reason, inMs: delay, failures: this.failures, ...diagnostics });
     if (this.handles.has("reconnect")) return;
     this.after("reconnect", delay, () => {
       if (this.ensureSocket()) this.reconnects += 1;
@@ -402,6 +419,10 @@ export class FyersLiveFeed implements LiveFeed {
   private watchdog() {
     if (!this.running) return;
     const now = this.clock();
+    // A watchdog that runs well past its interval means the event loop was blocked: ticks queue up and the socket looks silent.
+    const late = this.lastWatchdogAt === null ? 0 : now - this.lastWatchdogAt - this.tuning.watchdogEveryMs;
+    this.lastWatchdogAt = now;
+    if (late >= FEED_STALL_WARN_MS) this.log.warn("live watchdog ran late: the process was busy", { lateMs: late });
     if (!this.marketOpen(now)) {
       if (this.socket || this.state !== "disconnected" || this.handles.has("reconnect")) {
         this.clear("reconnect");

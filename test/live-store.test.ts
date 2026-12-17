@@ -7,7 +7,7 @@ import type { Bar, HistoryResult } from "../src/broker/fyers.js";
 import { openDb, readKv, type Db } from "../src/db.js";
 import { foldTick, newAgg, seedAgg, type SymbolAgg } from "../src/live/aggregate.js";
 import { bucketOf, mergeMinutes } from "../src/live/merge.js";
-import { LiveRecovery, RECOVERY_KEY, downtimeStart, latestSessionDay, mergeTasks, minuteFetcher, planRecovery, recoveryWindowStart, sessionSlices, type HistoryFn } from "../src/live/recovery.js";
+import { LiveRecovery, RECOVERY_KEY, applyCooldown, downtimeStart, latestSessionDay, mergeTasks, minuteFetcher, planRecovery, recoveryWindowStart, sessionSlices, type HistoryFn } from "../src/live/recovery.js";
 import { SqliteLiveStore } from "../src/live/store.js";
 import type { MinuteBar, Tick } from "../src/live/types.js";
 import { DAY_MS, MINUTE_MS, parseIsoDay } from "../src/time.js";
@@ -300,9 +300,10 @@ function fakeBroker(clock: { now: number }, options: { fail?: (symbol: string, c
   return { calls, fetch };
 }
 
-function makeRecovery(store: SqliteLiveStore, db: Db, clock: { now: number }, broker: ReturnType<typeof fakeBroker>, symbols: string[] = []) {
+function makeRecovery(store: SqliteLiveStore, db: Db, clock: { now: number }, broker: ReturnType<typeof fakeBroker>, symbols: string[] = [], extra: { marketOpen?: (time: number) => boolean } = {}) {
   const sleeps: number[] = [];
   const recovery = new LiveRecovery({
+    ...extra,
     db,
     store,
     fetch: broker.fetch,
@@ -414,6 +415,52 @@ describe("recovery runs", () => {
     expect(report.bars).toBe(18);
     // Outside the session there's nothing to repair.
     expect(await recovery.recoverGap({ from: mon(16), to: mon(17) })).toMatchObject({ calls: 0, planned: 0 });
+  });
+
+  it("in market hours, doesn't refetch a symbol within the cooldown; after the close it settles the day once", async () => {
+    const { db, store, clock } = makeStore(mon(10, 0, 30));
+    const broker = fakeBroker(clock);
+    const open = { value: true };
+    const { recovery } = makeRecovery(store, db, clock, broker, ["SBIN", "INFY"], { marketOpen: () => open.value });
+
+    await recovery.recoverSymbols(["SBIN"]);
+    expect(broker.calls.map((call) => call.symbol)).toEqual(["SBIN"]);
+    // SBIN ticks on, leaves the lease, comes back 10 minutes later: no new call (its minutes are live bars).
+    clock.now = mon(10, 12);
+    store.record([tick("SBIN", mon(10, 11, 30), 101, 5_000)]);
+    store.flushDue();
+    expect(await recovery.recoverSymbols(["SBIN"])).toMatchObject({ calls: 0, deferred: 1 });
+    // A socket gap repairs INFY (never fetched) but not SBIN.
+    await recovery.recoverGap({ from: mon(10, 5), to: mon(10, 11) });
+    expect(broker.calls.map((call) => call.symbol)).toEqual(["SBIN", "INFY"]);
+    expect(recovery.status().deferredToday).toBe(2);
+    // Past the cooldown it's fetched again.
+    clock.now = mon(10, 45);
+    await recovery.recoverSymbols(["SBIN"]);
+    expect(broker.calls.map((call) => call.symbol)).toEqual(["SBIN", "INFY", "SBIN"]);
+
+    // Nothing is settled while the market is open.
+    expect(recovery.settle()).toBeNull();
+    store.record([tick("TCS", mon(14, 0, 10), 300, 1_000), tick("SBIN", mon(14, 0, 20), 102, 9_000)]);
+    store.flushDue();
+    open.value = false;
+    clock.now = mon(15, 40);
+    const report = await recovery.settle();
+    // SBIN (after its last fetch) and TCS have live minutes; INFY has only broker minutes, so it isn't listed.
+    expect(broker.calls.slice(3).map((call) => [call.symbol, call.from, call.to])).toEqual([
+      ["SBIN", mon(9, 15), mon(15, 30)],
+      ["TCS", mon(9, 15), mon(15, 30)],
+    ]);
+    expect(report).toMatchObject({ reason: "settle", calls: 2, pending: 0 });
+    expect(store.minuteBars("SBIN", mon(9, 15), mon(15, 30)).every((bar) => bar.source === "broker")).toBe(true);
+    expect(recovery.settle()).toBeNull(); // once per session
+  });
+
+  it("splits tasks by the cooldown (pure)", () => {
+    const task = (symbol: string) => ({ symbol, day: d("2026-11-16"), from: mon(9, 15), to: mon(10) });
+    const split = applyCooldown([task("A"), task("B"), task("C")], new Map([["A", mon(9, 50)], ["B", mon(9, 20)]]), mon(10), 30 * MINUTE_MS);
+    expect(split.now.map((t) => t.symbol)).toEqual(["B", "C"]);
+    expect(split.deferred.map((t) => t.symbol)).toEqual(["A"]);
   });
 
   it("stops asking for a day the broker has no minutes for (a holiday)", async () => {

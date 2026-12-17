@@ -163,6 +163,7 @@ export class LiveService {
         log,
         clock,
         sleep: test?.sleep ?? ((ms) => this.sleep(ms)),
+        marketOpen: test?.marketOpen,
       });
       inner.onTick((tick) => this.store.record([tick]));
       inner.onReconnect((gap) => void recovery?.recoverGap(gap));
@@ -215,6 +216,8 @@ export class LiveService {
       const status = recovery.status();
       if (!status.running && status.pending > 0) void recovery.resume();
     });
+    // After the close, make the session's minutes exact (once per session; see LiveRecovery.settle).
+    this.every(60_000, () => void recovery.settle());
     this.feed.start();
     this.leases.refresh();
     this.every(1_000, () => this.leases.refresh());
