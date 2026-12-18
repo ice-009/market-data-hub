@@ -1,4 +1,4 @@
-# Market Data Hub
+# Market Data Hub · Self-hosted NSE market data API
 
 [![CI](https://github.com/ice-009/market-data-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/ice-009/market-data-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -7,8 +7,12 @@
 broker connection and the downloads; every project you build (a trading terminal, a backtester, a
 notebook, a bot) asks the hub for data with an API key instead of talking to the broker itself.
 
+[Start with end-of-day data](#run-without-a-broker-end-of-day-mode) · [Read the API reference](docs/api.md) · [Connect a project](#connect-a-project)
+
+For a working example, [BhaavScope](https://github.com/ice-009/tradex-public) (formerly Tradex) uses the hub for NSE charts, stock screening and futures backtests. The code is public. You run the service with your own data access.
+
 ```
- Fyers API ─┐                                             ┌─▶ Tradex (terminal)
+ Fyers API ─┐                                             ┌─▶ BhaavScope (terminal)
             ├─▶  Market Data Hub  ──  HTTPS + API key  ───┼─▶ Pine Lab (backtester)
  NSE files ─┘   (your machine)                            └─▶ notebooks, scripts, bots
 ```
@@ -27,9 +31,9 @@ notebook, a bot) asks the hub for data with an API key instead of talking to the
 
 > **Status:** milestones **H0** (server, keys, Docker, tunnel), **H1** (history and reference data),
 > **H2** (live quotes, one shared broker socket, a Server-Sent Events stream that survives hub
-> restarts), **H4** (backups, health monitoring, the Oracle Cloud guide, importing Tradex's
-> stored data) and **H5** (the endpoints Tradex needs to stop fetching on its own: batch candles,
-> futures contracts, 1-minute candles, F&O by day and range) are done. In progress: a TypeScript client and the Tradex data source (H3). See the
+> restarts), **H4** (backups, health monitoring, the Oracle Cloud guide, importing BhaavScope's
+> stored data) and **H5** (the endpoints BhaavScope needs to stop fetching on its own: batch candles,
+> futures contracts, 1-minute candles, F&O by day and range) are done. In progress: a TypeScript client and the BhaavScope data source (H3). See the
 > [roadmap](#roadmap). Endpoints below are marked ✅ (works today) or 🚧 (planned).
 
 ---
@@ -267,7 +271,7 @@ print(r.json())
 > visible in the page. Call it from your app's server side.
 
 **Planned:** a typed TypeScript client (`packages/client`) with retries and live-stream support,
-and a `hub` data source in Tradex so it runs without any broker credentials of its own (🚧 H3).
+and a `hub` data source in BhaavScope so it runs without any broker credentials of its own (🚧 H3).
 
 ---
 
@@ -499,8 +503,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
   failing or stopped for the day, the live feed down during market hours, backups over 2 days old,
   low free disk.
   Point an uptime checker at `/v1/status?strict=1` (503 when unhealthy) with a key of its own.
-- **Coming from Tradex?** `npm run hub -- data import-tradex --db <Tradex .cache/market.db>
-  --screener <.cache/screener> --dry-run` shows what Tradex's stored candles, delivery % and F&O
+- **Coming from BhaavScope?** `npm run hub -- data import-tradex --db <BhaavScope .cache/market.db>
+  --screener <.cache/screener> --dry-run` shows what BhaavScope's stored candles, delivery % and F&O
   history would bring; the whole move is in [docs/migrate-tradex.md](docs/migrate-tradex.md).
 - **Decades of history:** the broker serves 5 years of daily candles; NSE's archive goes back to
   1994. `npm run hub -- data nse-history` downloads it (raw daily prices of every stock, delisted
@@ -573,7 +577,7 @@ market-data-hub/
 │  ├─ live/              # live prices: feed, store (quotes, 1-minute bars), gap repair,
 │  │                     #   candle merge, stream fan-out, and service.ts wiring them
 │  ├─ jobs/              # scheduler (NSE files, queued jobs, nightly backup), backfill and NSE history jobs
-│  ├─ import/            # `data import-tradex`: Tradex's stored data → the hub (mapping rules in tradexMap.ts)
+│  ├─ import/            # `data import-tradex`: BhaavScope's stored data → the hub (mapping rules in tradexMap.ts)
 │  └─ http/
 │     ├─ app.ts          # Hono app: /healthz, auth middleware, requireScope, /v1/status, errors
 │     └─ routes/         # candles, reference data, live (quotes, stream, pins), data quality
@@ -581,7 +585,7 @@ market-data-hub/
 ├─ docs/
 │  ├─ api.md             # API and CLI reference
 │  ├─ h2-design.md       # live prices: design, restart recovery, what's unverified
-│  ├─ migrate-tradex.md  # moving Tradex onto the hub, with its data
+│  ├─ migrate-tradex.md  # moving BhaavScope onto the hub, with its data
 │  ├─ oracle.md          # always-on on an Oracle Cloud Always Free ARM VM
 │  ├─ plan.md            # design and milestones
 │  └─ tunnel.md          # Cloudflare Tunnel guide
@@ -669,9 +673,9 @@ F&O open interest and membership.
 | **H0** | Server, API keys with scopes and rate limits, status, scrubbed logging, SQLite, Docker, tunnel guide, CI | ✅ done |
 | **H1** | History and reference data: broker login and request budget, candle store, NSE cash and F&O bhavcopy, universes, lots, ban list, results calendar, regime | ✅ done |
 | **H2** | Live: quotes cache, one shared broker socket with polling fallback, Server-Sent Events stream, restart-proof storage and gap repair | ✅ done (a few broker details still to confirm on a live account — see [docs/h2-design.md](docs/h2-design.md#not-yet-verified-against-a-live-account)) |
-| **H3** | TypeScript client package; a `hub` data source in Tradex | 🚧 |
-| **H4** | Backups (online, rotated, nightly), health in `/v1/status` for uptime checks, [Oracle Cloud guide](docs/oracle.md), [importing Tradex's stored data](docs/migrate-tradex.md) | ✅ done |
-| **H5** | Endpoints for Tradex to drop its own broker and NSE fetching: batch daily candles, one day's OI across stocks, F&O membership over a range, futures contracts as symbols, 1-minute candles | ✅ done |
+| **H3** | TypeScript client package; a `hub` data source in BhaavScope | 🚧 |
+| **H4** | Backups (online, rotated, nightly), health in `/v1/status` for uptime checks, [Oracle Cloud guide](docs/oracle.md), [importing BhaavScope's stored data](docs/migrate-tradex.md) | ✅ done |
+| **H5** | Endpoints for BhaavScope to drop its own broker and NSE fetching: batch daily candles, one day's OI across stocks, F&O membership over a range, futures contracts as symbols, 1-minute candles | ✅ done |
 | **H6** | 30 years of daily history from NSE's archive: download (cash since 1994, F&O since 2001) ✅; renamed tickers joined, point in time (`/v1/symbols`) ✅; split/bonus adjustment, raw and adjusted (`/v1/adjustments`, `?adjust=none`) ✅; serving it through `/v1/candles` before the broker's window | 🚧 |
 
 Design details: [docs/plan.md](docs/plan.md).
