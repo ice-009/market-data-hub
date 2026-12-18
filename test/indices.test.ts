@@ -245,7 +245,8 @@ describe("the API", () => {
     expect(auto.status).toBe(200);
     expect(auto.body).toMatchObject({ symbol: "NIFTYAUTO", synthetic: false, complete: false });
     expect(auto.body.candles.map((bar: { c: number }) => bar.c)).toEqual([100, 101]);
-    expect((await get("/v1/candles?symbol=NIFTYAUTO&tf=15m")).status).toBe(404);
+    // Keep this range before the fixed hub clock, even as the real date advances.
+    expect((await get("/v1/candles?symbol=NIFTYAUTO&tf=15m&from=2026-11-16&to=2026-11-17")).status).toBe(404);
     const basket = await get("/v1/candles?symbol=EW-IT&tf=1d&from=2026-11-01&to=2026-11-17");
     expect(basket.status).toBe(200);
     expect(basket.body.synthetic).toBe(true);
